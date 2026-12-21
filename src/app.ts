@@ -1,16 +1,24 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import jwt from "@fastify/jwt";
+import type { Queue } from "bullmq";
 import type { Pool } from "pg";
 import type { Redis } from "ioredis";
 import type { Config } from "./config.js";
 import { createPool } from "./db/pool.js";
 import { createRedis, closeRedis } from "./redis/client.js";
 import { authenticate } from "./auth/guards.js";
+import type { OfferTimeoutJobData } from "./modules/dispatch/queue.js";
 import { authRoutes } from "./modules/auth/routes.js";
 import { evalRoutes } from "./modules/eval/routes.js";
 import { orderRoutes } from "./modules/orders/routes.js";
 import { riderRoutes } from "./modules/riders/routes.js";
 import { errorHandler, notFoundHandler, registerOpenApi } from "./errors.js";
+
+/** External resources the app routes may need, supplied by the server or tests. */
+export type AppDeps = {
+  /** Queue carrying offer-timeout jobs; accept removes the accepted offer's job. */
+  offerTimeoutQueue?: Queue<OfferTimeoutJobData>;
+};
 
 declare module "fastify" {
   interface FastifyInstance {
@@ -25,7 +33,7 @@ declare module "fastify" {
  * Build the Fastify application. Plugins and routes are registered here so
  * tests can exercise the app through `app.inject` without opening a socket.
  */
-export async function buildApp(config: Config): Promise<FastifyInstance> {
+export async function buildApp(config: Config, deps: AppDeps = {}): Promise<FastifyInstance> {
   const app = Fastify({ logger: true });
 
   const db = createPool(config.databaseUrl);
@@ -52,7 +60,10 @@ export async function buildApp(config: Config): Promise<FastifyInstance> {
   app.get("/healthz", async () => ({ status: "ok" }));
   await app.register(authRoutes, { prefix: "/api/auth" });
   await app.register(orderRoutes, { prefix: "/api/orders" });
-  await app.register(riderRoutes, { prefix: "/api/riders" });
+  await app.register(riderRoutes, {
+    prefix: "/api/riders",
+    offerTimeoutQueue: deps.offerTimeoutQueue,
+  });
   if (config.evalMode) {
     await app.register(evalRoutes, { prefix: "/api/eval" });
   }

@@ -11,7 +11,13 @@ import { startDispatchReconciler } from "./modules/dispatch/reconciler.js";
 import { setDispatchOnReady } from "./modules/orders/statusService.js";
 
 const config = loadConfig(process.env);
-const app = await buildApp(config);
+// The queues are created first so the app's accept route can remove an
+// accepted offer's timeout job; they get their own BullMQ-managed Redis
+// connections (a worker's blocking connection must not be the app's normal
+// client), while the worker still uses the app's pool and Redis client.
+const dispatchQueue = createDispatchQueue(config.redisUrl);
+const offerTimeoutQueue = createOfferTimeoutQueue(config.redisUrl);
+const app = await buildApp(config, { offerTimeoutQueue });
 
 // The sweeper reuses the app's Postgres pool and Redis client. Its timer is
 // unref'd, so it never keeps the process alive on its own.
@@ -21,11 +27,6 @@ const stopOfflineSweeper = startOfflineSweeper({
   onError: (error) => app.log.error({ err: error }, "offline sweeper failed"),
 });
 
-// The dispatch queue/worker get their own BullMQ-managed Redis connections
-// (a worker's blocking connection must not be the app's normal client); the
-// worker still uses the app's pool and Redis client for its actual work.
-const dispatchQueue = createDispatchQueue(config.redisUrl);
-const offerTimeoutQueue = createOfferTimeoutQueue(config.redisUrl);
 const dispatchWorker = createDispatchWorker({
   db: app.db,
   redis: app.redis,

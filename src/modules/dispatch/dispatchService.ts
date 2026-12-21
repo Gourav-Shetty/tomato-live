@@ -210,35 +210,55 @@ async function planDispatch(
   return { kind: "offered", offerId, riderId, expiresAt: inserted.rows[0].expires_at };
 }
 
-/** Publish `offer_created` to the order and rider channels the SSE layer reads. */
-async function publishOfferCreated(
-  deps: DispatchDeps,
-  orderId: string,
-  offer: { offerId: string; riderId: string; expiresAt: Date },
+/**
+ * Publish one JSON event to several channels in a single Redis pipeline.
+ *
+ * Shared by dispatch and accept so both speak the same pub/sub mechanism the
+ * SSE layer reads. Failures go to `onError` and are never thrown: the database
+ * change is already committed, so a lost notification must not fail the
+ * request.
+ */
+export async function publishEvent(
+  redis: Redis,
+  channels: string[],
+  payload: Record<string, unknown>,
+  onError?: (error: unknown) => void,
 ): Promise<void> {
-  const payload = JSON.stringify({
-    type: "offer_created",
-    order_id: orderId,
-    offer_id: offer.offerId,
-    rider_id: offer.riderId,
-    expires_at: offer.expiresAt.toISOString(),
-  });
+  const message = JSON.stringify(payload);
   try {
-    const results = await deps.redis
-      .pipeline()
-      .publish(`order:${orderId}`, payload)
-      .publish(`rider:${offer.riderId}`, payload)
-      .exec();
+    const pipeline = redis.pipeline();
+    for (const channel of channels) pipeline.publish(channel, message);
+    const results = await pipeline.exec();
     if (results) {
       for (const [error] of results) {
         if (error) throw error;
       }
     }
   } catch (error) {
-    // The offer is already committed; a lost notification only delays the
-    // rider, who can still see it via GET /api/riders/:id/offers.
-    deps.onError?.(error);
+    onError?.(error);
   }
+}
+
+/** Publish `offer_created` to the order and rider channels the SSE layer reads. */
+async function publishOfferCreated(
+  deps: DispatchDeps,
+  orderId: string,
+  offer: { offerId: string; riderId: string; expiresAt: Date },
+): Promise<void> {
+  // The offer is already committed; a lost notification only delays the
+  // rider, who can still see it via GET /api/riders/:id/offers.
+  await publishEvent(
+    deps.redis,
+    [`order:${orderId}`, `rider:${offer.riderId}`],
+    {
+      type: "offer_created",
+      order_id: orderId,
+      offer_id: offer.offerId,
+      rider_id: offer.riderId,
+      expires_at: offer.expiresAt.toISOString(),
+    },
+    deps.onError,
+  );
 }
 
 /**

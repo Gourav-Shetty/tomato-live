@@ -1,8 +1,17 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { Queue } from "bullmq";
 import { requireRole } from "../../auth/guards.js";
 import { AppError } from "../../errors.js";
+import type { OfferTimeoutJobData } from "../dispatch/queue.js";
+import { acceptOffer } from "./acceptService.js";
 import { parseCoordinates, recordPing, type LocationBody } from "./locationService.js";
 import { listPendingOffers } from "./offersService.js";
+
+/** Dependencies the rider routes need from the running app. */
+export type RiderRoutesOptions = {
+  /** Queue holding offer-timeout jobs; accept removes the accepted offer's job. */
+  offerTimeoutQueue?: Queue<OfferTimeoutJobData>;
+};
 
 const UUID_PATTERN =
   "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
@@ -12,6 +21,15 @@ const riderParamsSchema = {
   required: ["id"],
   properties: {
     id: { type: "string", pattern: UUID_PATTERN },
+  },
+} as const;
+
+const acceptParamsSchema = {
+  type: "object",
+  required: ["id", "offerId"],
+  properties: {
+    id: { type: "string", pattern: UUID_PATTERN },
+    offerId: { type: "string", pattern: UUID_PATTERN },
   },
 } as const;
 
@@ -51,7 +69,10 @@ async function authorizeRider(
  * Rider routes, registered under `/api/riders`. A ping is high frequency, so
  * it only writes Redis; Postgres holds the rider profile used for authz.
  */
-export async function riderRoutes(app: FastifyInstance): Promise<void> {
+export async function riderRoutes(
+  app: FastifyInstance,
+  opts: RiderRoutesOptions = {},
+): Promise<void> {
   app.post<{ Params: { id: string }; Body: LocationBody }>(
     "/:id/location",
     {
@@ -88,6 +109,32 @@ export async function riderRoutes(app: FastifyInstance): Promise<void> {
     async (request) => {
       await authorizeRider(app, request);
       return listPendingOffers({ db: app.db }, request.params.id);
+    },
+  );
+
+  app.post<{ Params: { id: string; offerId: string } }>(
+    "/:id/offers/:offerId/accept",
+    {
+      preHandler: [app.authenticate, requireRole("rider", "admin")],
+      schema: {
+        tags: ["riders"],
+        summary: "Accept a pending offer",
+        params: acceptParamsSchema,
+      },
+    },
+    async (request) => {
+      await authorizeRider(app, request);
+      return acceptOffer(
+        {
+          db: app.db,
+          redis: app.redis,
+          offerTimeoutQueue: opts.offerTimeoutQueue,
+          // Post-commit side effects never fail the accept; log what was lost.
+          onError: (error) => request.log.error({ err: error }, "accept side effect failed"),
+        },
+        request.params.id,
+        request.params.offerId,
+      );
     },
   );
 }
