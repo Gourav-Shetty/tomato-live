@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { requireRole } from "../../auth/guards.js";
-import { createOrder, type CreateOrderInput } from "./service.js";
+import { createOrder, getOrder, type CreateOrderInput } from "./service.js";
 import { changeStatus } from "./statusService.js";
 import { ORDER_STATUSES, type OrderStatus } from "./stateMachine.js";
 
@@ -80,6 +80,24 @@ export async function orderRoutes(app: FastifyInstance): Promise<void> {
       const { order } = await createOrder({ db: app.db }, request.user.sub, request.body, key);
       return reply.code(200).send(order);
     },
+  );
+
+  app.get<{ Params: { id: string } }>(
+    "/:id",
+    {
+      // Any authenticated role may ask; the service decides who may see it.
+      preHandler: [app.authenticate],
+      schema: {
+        tags: ["orders"],
+        summary: "Get an order",
+        params: orderParamsSchema,
+      },
+    },
+    async (request) =>
+      getOrder({ db: app.db }, request.params.id, {
+        userId: request.user.sub,
+        role: request.user.role,
+      }),
   );
 
   app.post<{ Params: { id: string }; Body: { status: OrderStatus } }>(

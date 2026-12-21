@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Pool } from "pg";
 import { AppError } from "../../errors.js";
+import type { Role } from "../../auth/guards.js";
 import {
   serializeOrder,
   type OrderItemRow,
@@ -36,6 +37,9 @@ export type CreateOrderInput = {
 
 /** What the service needs from the app. */
 export type OrderDeps = { db: Pool };
+
+/** The caller, from the JWT: user id plus role. */
+export type OrderActor = { userId: string; role: Role };
 
 /** Result of order creation; `replayed` is true when a stored response was returned. */
 export type CreateOrderResult = { order: OrderJson; replayed: boolean };
@@ -247,4 +251,67 @@ export async function createOrder(
   } finally {
     client.release();
   }
+}
+
+/**
+ * Object-level read access: admin always, the customer who placed it, the
+ * restaurant that owns it, or the rider assigned to it. Everyone else is a
+ * stranger to this order.
+ */
+async function canReadOrder(db: Pool, order: OrderRow, actor: OrderActor): Promise<boolean> {
+  if (actor.role === "admin") return true;
+  if (order.customer_id === actor.userId) return true;
+
+  if (actor.role === "restaurant") {
+    const owned = await db.query("SELECT 1 FROM restaurants WHERE id = $1 AND user_id = $2", [
+      order.restaurant_id,
+      actor.userId,
+    ]);
+    return (owned.rowCount ?? 0) > 0;
+  }
+
+  if (actor.role === "rider" && order.rider_id !== null) {
+    const assigned = await db.query("SELECT 1 FROM riders WHERE id = $1 AND user_id = $2", [
+      order.rider_id,
+      actor.userId,
+    ]);
+    return (assigned.rowCount ?? 0) > 0;
+  }
+
+  return false;
+}
+
+/**
+ * Read one order with its items on behalf of `actor`.
+ *
+ * Throws `404 NOT_FOUND` for an unknown order and `403 FORBIDDEN` when the
+ * caller has no stake in it; otherwise returns the same JSON every order
+ * endpoint uses.
+ */
+export async function getOrder(
+  deps: OrderDeps,
+  orderId: string,
+  actor: OrderActor,
+): Promise<OrderJson> {
+  const found = await deps.db.query<OrderRow>(
+    `SELECT id, customer_id, restaurant_id, status, total_cents,
+            delivery_lat, delivery_lng, rider_id, created_at
+       FROM orders
+      WHERE id = $1`,
+    [orderId],
+  );
+  if (found.rowCount === 0) {
+    throw new AppError("NOT_FOUND", 404, "Order not found", { order_id: orderId });
+  }
+
+  const order = found.rows[0];
+  if (!(await canReadOrder(deps.db, order, actor))) {
+    throw new AppError("FORBIDDEN", 403, "Forbidden", { order_id: orderId });
+  }
+
+  const items = await deps.db.query<OrderItemRow>(
+    "SELECT name, qty, unit_price_cents FROM order_items WHERE order_id = $1 ORDER BY id",
+    [orderId],
+  );
+  return serializeOrder(order, items.rows);
 }
