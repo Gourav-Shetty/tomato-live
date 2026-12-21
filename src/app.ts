@@ -6,6 +6,7 @@ import { createPool } from "./db/pool.js";
 import { authenticate } from "./auth/guards.js";
 import { authRoutes } from "./modules/auth/routes.js";
 import { evalRoutes } from "./modules/eval/routes.js";
+import { orderRoutes } from "./modules/orders/routes.js";
 import { errorHandler, notFoundHandler, registerOpenApi } from "./errors.js";
 
 declare module "fastify" {
@@ -38,6 +39,7 @@ export async function buildApp(config: Config): Promise<FastifyInstance> {
 
   app.get("/healthz", async () => ({ status: "ok" }));
   await app.register(authRoutes, { prefix: "/api/auth" });
+  await app.register(orderRoutes, { prefix: "/api/orders" });
   if (config.evalMode) {
     await app.register(evalRoutes, { prefix: "/api/eval" });
   }

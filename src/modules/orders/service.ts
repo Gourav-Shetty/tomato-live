@@ -1,0 +1,250 @@
+import { createHash } from "node:crypto";
+import type { Pool } from "pg";
+import { AppError } from "../../errors.js";
+import {
+  serializeOrder,
+  type OrderItemRow,
+  type OrderJson,
+  type OrderRow,
+} from "./serializer.js";
+
+/** One requested line item; prices are rupees, `price` is an alias of `unit_price`. */
+export type CreateOrderItemInput = {
+  name: string;
+  qty: number;
+  unit_price?: number;
+  price?: number;
+};
+
+/**
+ * Body of `POST /api/orders`.
+ *
+ * The contract fixes the meaning but not every spelling, so both snake_case
+ * and camelCase restaurant ids, both item price names, and both delivery
+ * coordinate shapes are accepted.
+ */
+export type CreateOrderInput = {
+  restaurant_id?: string;
+  restaurantId?: string;
+  items?: CreateOrderItemInput[];
+  delivery?: { lat: number; lng: number };
+  delivery_lat?: number;
+  delivery_lng?: number;
+  total?: number;
+  total_cents?: number;
+};
+
+/** What the service needs from the app. */
+export type OrderDeps = { db: Pool };
+
+/** Result of order creation; `replayed` is true when a stored response was returned. */
+export type CreateOrderResult = { order: OrderJson; replayed: boolean };
+
+/** Endpoint name stored with each idempotency key. */
+export const CREATE_ORDER_ENDPOINT = "POST /api/orders";
+
+type NormalizedItem = { name: string; qty: number; unit_price_cents: number };
+
+/** Canonical request body: aliases resolved, prices in paise, fixed key order. */
+type NormalizedBody = {
+  restaurant_id: string;
+  items: NormalizedItem[];
+  delivery: { lat: number; lng: number } | null;
+  total_cents: number | null;
+};
+
+type StoredResponse = {
+  request_hash: string;
+  response_status: number | null;
+  response_body: OrderJson | null;
+};
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function itemUnitPriceCents(item: CreateOrderItemInput): number {
+  if (typeof item.unit_price === "number") return Math.round(item.unit_price * 100);
+  if (typeof item.price === "number") return Math.round(item.price * 100);
+  return 0;
+}
+
+/**
+ * Resolve aliases into one canonical shape. Two requests that differ only in
+ * spelling normalize to the same value, so they share an idempotency hash.
+ */
+function normalize(body: CreateOrderInput): NormalizedBody {
+  const restaurantId = body.restaurant_id ?? body.restaurantId;
+  if (restaurantId === undefined || restaurantId === "") {
+    throw new AppError("VALIDATION_ERROR", 400, "restaurant_id is required");
+  }
+
+  const items = (body.items ?? []).map((item) => ({
+    name: item.name,
+    qty: item.qty,
+    unit_price_cents: itemUnitPriceCents(item),
+  }));
+
+  let delivery: { lat: number; lng: number } | null = null;
+  if (body.delivery !== undefined) {
+    delivery = { lat: body.delivery.lat, lng: body.delivery.lng };
+  } else if (body.delivery_lat !== undefined || body.delivery_lng !== undefined) {
+    if (body.delivery_lat === undefined || body.delivery_lng === undefined) {
+      throw new AppError(
+        "VALIDATION_ERROR",
+        400,
+        "delivery_lat and delivery_lng must be provided together",
+      );
+    }
+    delivery = { lat: body.delivery_lat, lng: body.delivery_lng };
+  }
+
+  const explicitTotalCents =
+    typeof body.total_cents === "number"
+      ? body.total_cents
+      : typeof body.total === "number"
+        ? Math.round(body.total * 100)
+        : null;
+
+  return {
+    restaurant_id: restaurantId,
+    items,
+    delivery,
+    // With items the total is computed from them, so an explicit total is
+    // irrelevant to the result and must not split the idempotency hash.
+    total_cents: items.length > 0 ? null : explicitTotalCents,
+  };
+}
+
+function resolveTotalCents(body: NormalizedBody): number {
+  if (body.items.length > 0) {
+    return body.items.reduce((sum, item) => sum + item.qty * item.unit_price_cents, 0);
+  }
+  if (body.total_cents === null) {
+    throw new AppError(
+      "VALIDATION_ERROR",
+      400,
+      "total or total_cents is required when there are no items",
+    );
+  }
+  return body.total_cents;
+}
+
+/**
+ * Create an order for `userId` (a customer), idempotently when a key is given.
+ *
+ * The order, its items and the stored response for the idempotency key commit
+ * in one transaction. A repeated key with the same normalized body returns the
+ * stored order JSON; a repeated key with a different body is `409 CONFLICT`.
+ * Without a key the request is processed normally.
+ */
+export async function createOrder(
+  deps: OrderDeps,
+  userId: string,
+  body: CreateOrderInput,
+  idempotencyKey?: string,
+): Promise<CreateOrderResult> {
+  const normalized = normalize(body);
+  const totalCents = resolveTotalCents(normalized);
+  const requestHash = sha256(JSON.stringify(normalized));
+  const trimmedKey = idempotencyKey?.trim();
+  const key = trimmedKey ? trimmedKey : undefined;
+
+  const client = await deps.db.connect();
+  try {
+    await client.query("BEGIN");
+
+    if (key !== undefined) {
+      // Claim (user, key, endpoint). A concurrent request blocks here until the
+      // first transaction commits, then sees its stored response.
+      const claimed = await client.query(
+        `INSERT INTO idempotency_keys (key, user_id, endpoint, request_hash)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (user_id, key, endpoint) DO NOTHING
+         RETURNING key`,
+        [key, userId, CREATE_ORDER_ENDPOINT, requestHash],
+      );
+      if (claimed.rowCount === 0) {
+        const stored = await client.query<StoredResponse>(
+          `SELECT request_hash, response_status, response_body
+           FROM idempotency_keys
+           WHERE user_id = $1 AND key = $2 AND endpoint = $3`,
+          [userId, key, CREATE_ORDER_ENDPOINT],
+        );
+        const row = stored.rows[0];
+        await client.query("ROLLBACK");
+        if (row.request_hash !== requestHash) {
+          throw new AppError(
+            "CONFLICT",
+            409,
+            "Idempotency key was already used with a different request body",
+          );
+        }
+        if (row.response_body === null) {
+          throw new AppError(
+            "CONFLICT",
+            409,
+            "A request with this idempotency key is already in progress",
+          );
+        }
+        return { order: row.response_body, replayed: true };
+      }
+    }
+
+    const restaurant = await client.query<{ lat: number; lng: number }>(
+      "SELECT lat, lng FROM restaurants WHERE id = $1",
+      [normalized.restaurant_id],
+    );
+    if (restaurant.rowCount === 0) {
+      throw new AppError("NOT_FOUND", 404, "Restaurant not found", {
+        restaurant_id: normalized.restaurant_id,
+      });
+    }
+
+    // The restaurant's coordinates stand in for an omitted delivery point.
+    const deliveryLat = normalized.delivery?.lat ?? restaurant.rows[0].lat;
+    const deliveryLng = normalized.delivery?.lng ?? restaurant.rows[0].lng;
+
+    const inserted = await client.query<OrderRow>(
+      `INSERT INTO orders (customer_id, restaurant_id, total_cents, delivery_lat, delivery_lng)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, customer_id, restaurant_id, status, total_cents,
+                 delivery_lat, delivery_lng, rider_id, created_at`,
+      [userId, normalized.restaurant_id, totalCents, deliveryLat, deliveryLng],
+    );
+    const row = inserted.rows[0];
+
+    const items: OrderItemRow[] = [];
+    for (const item of normalized.items) {
+      const insertedItem = await client.query<OrderItemRow>(
+        `INSERT INTO order_items (order_id, name, qty, unit_price_cents)
+         VALUES ($1, $2, $3, $4)
+         RETURNING name, qty, unit_price_cents`,
+        [row.id, item.name, item.qty, item.unit_price_cents],
+      );
+      items.push(insertedItem.rows[0]);
+    }
+
+    const order = serializeOrder(row, items);
+
+    if (key !== undefined) {
+      // Stored inside the same transaction: a replay can never observe a key
+      // without its response.
+      await client.query(
+        `UPDATE idempotency_keys
+         SET response_status = $4, response_body = $5
+         WHERE user_id = $1 AND key = $2 AND endpoint = $3`,
+        [userId, key, CREATE_ORDER_ENDPOINT, 200, order],
+      );
+    }
+
+    await client.query("COMMIT");
+    return { order, replayed: false };
+  } catch (error) {
+    // The replay path already rolled back; a second ROLLBACK only warns.
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
