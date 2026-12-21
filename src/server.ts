@@ -7,6 +7,7 @@ import {
   enqueueDispatch,
 } from "./modules/dispatch/queue.js";
 import { createDispatchWorker } from "./modules/dispatch/worker.js";
+import { startDispatchReconciler } from "./modules/dispatch/reconciler.js";
 import { setDispatchOnReady } from "./modules/orders/statusService.js";
 
 const config = loadConfig(process.env);
@@ -46,8 +47,18 @@ setDispatchOnReady(async (orderId) => {
   }
 });
 
+// Last line of defence for a lost enqueue: every READY, paid, unassigned
+// order without a live offer or dispatch job is enqueued again. The per-order
+// job id makes this safe to race with the READY hook.
+const stopDispatchReconciler = startDispatchReconciler({
+  db: app.db,
+  dispatchQueue,
+  onError: (error) => app.log.error({ err: error }, "dispatch reconciler failed"),
+});
+
 /** Stop the worker and the queues before the app's own connections close. */
 async function stopDispatch(): Promise<void> {
+  stopDispatchReconciler();
   await dispatchWorker.close();
   await dispatchQueue.close();
   await offerTimeoutQueue.close();

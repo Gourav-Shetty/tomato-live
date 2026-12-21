@@ -14,11 +14,16 @@ import {
   createDispatchQueue,
   createOfferTimeoutQueue,
   dispatchJobId,
+  dispatchRetryJobId,
   enqueueDispatch,
   offerTimeoutJobId,
   type DispatchJobData,
   type OfferTimeoutJobData,
 } from "../../src/modules/dispatch/queue.js";
+import {
+  reconcileReadyOrders,
+  startDispatchReconciler,
+} from "../../src/modules/dispatch/reconciler.js";
 import { processDispatchJob } from "../../src/modules/dispatch/worker.js";
 
 /**
@@ -418,6 +423,27 @@ describe("dispatchOrder", () => {
     }
   });
 
+  it("expires a stale pending offer instead of blocking dispatch forever", async () => {
+    const staleRider = await makeRider({ lat: 12.9701, lng: 77.5901, online: true });
+    const freshRider = await makeRider({ lat: 12.98, lng: 77.6, online: true });
+    const order = await makeOrder();
+    // The offer's timeout job was lost (crash, Redis restart, failed job):
+    // the row is still pending but already past its expiry.
+    await db.query(
+      "INSERT INTO offers (order_id, rider_id, status, expires_at) VALUES ($1, $2, 'pending', now() - interval '1 minute')",
+      [order, staleRider],
+    );
+
+    expect(await dispatchOrder(deps, order)).toBe("offered");
+
+    const rows = await db.query<{ status: string }>(
+      "SELECT status FROM offers WHERE order_id = $1",
+      [order],
+    );
+    expect(rows.rows.map((row) => row.status).sort()).toEqual(["expired", "pending"]);
+    expect((await pendingOffers(order))[0].rider_id).toBe(freshRider);
+  });
+
   it("creates exactly one pending offer when two dispatches race", async () => {
     // Two candidates: without the order lock each dispatch could pick one.
     await makeRider({ lat: 12.9701, lng: 77.5901, online: true });
@@ -442,6 +468,68 @@ describe("enqueueDispatch", () => {
     expect(jobs).toHaveLength(1);
     expect(jobs[0].id).toBe(dispatchJobId(orderId));
     expect(jobs[0].data).toEqual({ orderId });
+  });
+});
+
+describe("reconcileReadyOrders", () => {
+  it("enqueues a READY order whose dispatch enqueue was lost", async () => {
+    const order = await makeOrder({ status: "READY" });
+    // The READY hook failed, so no job exists for the order.
+    expect(await dispatchQueue.getJob(dispatchJobId(order))).toBeUndefined();
+
+    const enqueued = await reconcileReadyOrders({ db, dispatchQueue });
+
+    expect(enqueued).toContain(order);
+    expect(await dispatchQueue.getJob(dispatchJobId(order))).toBeDefined();
+    // The per-order job id keeps a second sweep a no-op.
+    expect(await reconcileReadyOrders({ db, dispatchQueue })).not.toContain(order);
+  });
+
+  it("skips assigned orders, live offers, unpaid orders and already scheduled dispatches", async () => {
+    const rider = await makeRider({ lat: 12.9701, lng: 77.5901, online: true });
+    const assigned = await makeOrder({ riderId: rider });
+    const withLiveOffer = await makeOrder();
+    await db.query(
+      "INSERT INTO offers (order_id, rider_id, status, expires_at) VALUES ($1, $2, 'pending', now() + interval '30 seconds')",
+      [withLiveOffer, rider],
+    );
+    const unpaid = await makeOrder({ paymentStatus: "pending" });
+    const alreadyQueued = await makeOrder();
+    await dispatchQueue.add(
+      "dispatch",
+      { orderId: alreadyQueued },
+      { delay: 60_000, jobId: dispatchRetryJobId(alreadyQueued, 1) },
+    );
+
+    const enqueued = await reconcileReadyOrders({ db, dispatchQueue });
+
+    expect(enqueued).not.toContain(assigned);
+    expect(enqueued).not.toContain(withLiveOffer);
+    expect(enqueued).not.toContain(unpaid);
+    expect(enqueued).not.toContain(alreadyQueued);
+  });
+});
+
+describe("startDispatchReconciler", () => {
+  it("unrefs its timer so it does not keep the process alive", () => {
+    const realSetInterval = globalThis.setInterval;
+    const timers: NodeJS.Timeout[] = [];
+    const spy = vi.spyOn(globalThis, "setInterval").mockImplementation(((
+      ...args: Parameters<typeof setInterval>
+    ) => {
+      const timer = realSetInterval(...args);
+      timers.push(timer);
+      return timer;
+    }) as typeof setInterval);
+
+    const stop = startDispatchReconciler({ db, dispatchQueue }, 60_000);
+    try {
+      expect(timers).toHaveLength(1);
+      expect(timers[0].hasRef()).toBe(false);
+    } finally {
+      stop();
+      spy.mockRestore();
+    }
   });
 });
 

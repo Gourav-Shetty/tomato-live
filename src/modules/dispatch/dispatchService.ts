@@ -159,6 +159,22 @@ async function planDispatch(
     return { kind: "skipped" };
   }
 
+  // A pending offer can outlive its timeout job (crash between commit and
+  // enqueue, a lost delayed job, a failed job). Expire stale rows here, under
+  // the order lock, or they would block this order forever: the pending check
+  // below and the partial unique index would both refuse a replacement.
+  // Accept already refuses an offer past `expires_at` (I4), so expiring is the
+  // truthful state. SKIP LOCKED avoids waiting on an accept in progress.
+  await client.query(
+    `UPDATE offers SET status = 'expired'
+      WHERE id IN (
+        SELECT id FROM offers
+         WHERE order_id = $1 AND status = 'pending' AND expires_at <= now()
+         FOR UPDATE SKIP LOCKED
+      )`,
+    [orderId],
+  );
+
   const pending = await client.query(
     "SELECT 1 FROM offers WHERE order_id = $1 AND status = 'pending' LIMIT 1",
     [orderId],
@@ -315,6 +331,11 @@ export async function dispatchOrder(
         jobId: offerTimeoutJobId(decision.offerId),
         removeOnComplete: true,
         removeOnFail: true,
+        // A one-shot timer that dies on a transient Redis error would leave a
+        // pending offer behind; retry a few times before giving up. Stale rows
+        // are also expired lazily by the next dispatch, as a last resort.
+        attempts: 3,
+        backoff: { type: "exponential", delay: 1000 },
       },
     );
   } catch (error) {
