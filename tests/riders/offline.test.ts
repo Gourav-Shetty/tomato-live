@@ -205,6 +205,38 @@ describe("sweepOfflineRiders", () => {
     expect((await getRider(otherRiderId)).status).toBe("offline");
   });
 
+  it("retries on the next sweep when the Postgres update fails", async () => {
+    const stale = new Date(Date.now() - 120_000);
+    await recordPing(app.redis, riderId, 12.97, 77.59, stale);
+    await app.redis.zadd("riders:last_ping", stale.getTime(), riderId);
+    await app.redis.del(`riders:online:${riderId}`);
+    await setRiderStatus(riderId, "available");
+
+    // Simulate a transient DB failure on the batched UPDATE.
+    const failingDb = {
+      query: vi.fn().mockRejectedValueOnce(new Error("db blip")),
+    } as unknown as Pool;
+    await expect(
+      sweepOfflineRiders({ redis: app.redis, db: failingDb, now: new Date() }),
+    ).rejects.toThrow("db blip");
+
+    // Nothing was garbage-collected, so the next sweep can retry the same ids.
+    expect(await app.redis.zscore("riders:last_ping", riderId)).not.toBeNull();
+    expect(await app.redis.zscore("riders:geo", riderId)).not.toBeNull();
+    expect((await getRider(riderId)).status).toBe("available");
+
+    const offline = await sweepOfflineRiders({
+      redis: app.redis,
+      db: app.db,
+      now: new Date(),
+    });
+
+    expect(offline).toContain(riderId);
+    expect(await app.redis.zscore("riders:last_ping", riderId)).toBeNull();
+    expect(await app.redis.zscore("riders:geo", riderId)).toBeNull();
+    expect((await getRider(riderId)).status).toBe("offline");
+  });
+
   it("returns an empty list when no rider is stale", async () => {
     await recordPing(app.redis, riderId, 12.97, 77.59, new Date());
 

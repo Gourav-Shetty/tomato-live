@@ -43,6 +43,11 @@ export async function sweepOfflineRiders(deps: OfflineSweepDeps): Promise<string
   const offline = candidates.filter((_, index) => presence[index] === null);
   if (offline.length === 0) return [];
 
+  // Postgres first: if this fails, the ids stay in `riders:last_ping` and the
+  // next sweep retries them. The update is idempotent, so a retry after a
+  // partial failure is safe.
+  await db.query("UPDATE riders SET status = 'offline' WHERE id = ANY($1::uuid[])", [offline]);
+
   const results = await redis
     .pipeline()
     .zrem(RIDERS_LAST_PING_KEY, ...offline)
@@ -54,7 +59,6 @@ export async function sweepOfflineRiders(deps: OfflineSweepDeps): Promise<string
     }
   }
 
-  await db.query("UPDATE riders SET status = 'offline' WHERE id = ANY($1::uuid[])", [offline]);
   return offline;
 }
 
