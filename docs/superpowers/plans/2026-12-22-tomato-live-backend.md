@@ -246,14 +246,14 @@ Register only customers from `/register`; ignore any client `role` field.
 
 **Interfaces:**
 - Produces: `createActors(deps, input: {riders:number; restaurants:number; customers:number; near:{lat:number; lng:number}; rider_capacity?:number}): Promise<{riders:{id,token,capacity}[]; restaurants:{id,token}[]; customers:{id,token}[]}>`
-- Route `POST /api/eval/actors`: returns 404 `NOT_FOUND` when `EVAL_MODE` is false; otherwise 201 with exactly those keys.
+- Route `POST /api/eval/actors`: returns 404 `NOT_FOUND` when `EVAL_MODE` is false; otherwise 200 with exactly those keys (unauthenticated when enabled).
 
 - [ ] **Step 1: Write the failing tests**
 
 ```ts
 it("creates actors with tokens", async () => {
   const res = await app.inject({ method: "POST", url: "/api/eval/actors", payload: { riders: 2, restaurants: 1, customers: 1, near: { lat: 12.97, lng: 77.59 }, rider_capacity: 2 } });
-  expect(res.statusCode).toBe(201);
+  expect(res.statusCode).toBe(200);
   const body = res.json();
   expect(Object.keys(body).sort()).toEqual(["customers", "restaurants", "riders"]);
   expect(body.riders[0]).toEqual({ id: expect.any(String), token: expect.any(String), capacity: 2 });
@@ -283,21 +283,21 @@ Create users `eval-rider-<n>@tomato.test` (password random), rider rows spread w
 - Produces: `createOrder(deps, userId: string, body: CreateOrderInput, idempotencyKey?: string): Promise<{order: OrderJson; replayed: boolean}>`
 - `CreateOrderInput` accepts `restaurant_id` (or `restaurantId`), `items[{name,qty,unit_price?|price?}]`, delivery coordinates as `delivery:{lat,lng}` or `delivery_lat`/`delivery_lng`, optional `total`.
 - Produces: `serializeOrder(row, items): {id,status,total,total_cents,currency:"INR",items,restaurant_id,customer_id,rider_id,created_at}`.
-- Route `POST /api/orders` (customer token) → 201 (or stored response on replay).
+- Route `POST /api/orders` (customer token) → 200 with the order JSON at the top level (the same stored response on replay).
 
 - [ ] **Step 1: Write the failing tests**
 
 ```ts
 it("creates an order with computed total", async () => {
   const res = await postOrder({ items: [{ name: "Dosa", qty: 2, unit_price: 120 }], restaurant_id: rid, delivery: { lat: 12.98, lng: 77.6 } }, "key-1");
-  expect(res.statusCode).toBe(201);
-  expect(res.json().order.status).toBe("PLACED");
-  expect(res.json().order.total).toBe(240);
-  expect(res.json().order.total_cents).toBe(24000);
+  expect(res.statusCode).toBe(200);
+  expect(res.json().status).toBe("PLACED");
+  expect(res.json().total).toBe(240);
+  expect(res.json().total_cents).toBe(24000);
 });
 it("replays the same key and body", async () => {
   const a = await postOrder(body, "key-1"); const b = await postOrder(body, "key-1");
-  expect(b.json().order.id).toBe(a.json().order.id);
+  expect(b.json().id).toBe(a.json().id);
   expect(dbCountOrders()).toBe(1);
 });
 it("rejects same key with a different body", async () => {
@@ -388,7 +388,7 @@ A transition table exactly as spec section 8. `changeStatus` runs in a transacti
 - Produces: `recordPing(redis: Redis, riderId: string, lat: number, lng: number, now: Date): Promise<void>` using one pipeline.
 - Produces: `isOnline(redis: Redis, riderId: string): Promise<boolean>` (`EXISTS riders:online:<id>`).
 - Produces: keys `riders:geo` (GEO), `riders:online:<id>` (TTL), `riders:last_ping` (ZSET).
-- Route `POST /api/riders/:id/location` body `{lat,lng}` (or latitude/longitude) → 204.
+- Route `POST /api/riders/:id/location` body `{lat,lng}` (or latitude/longitude) → 200 `{ok:true}`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -408,7 +408,7 @@ it("rejects out-of-range coordinates", async () => { /* lat 91 → 400 VALIDATIO
 
 - [ ] **Step 3: Implement**
 
-Validate lat ∈ [-90,90], lng ∈ [-180,180]. Authorize rider token whose rider row matches `:id`, or admin. Pipeline: `geoadd`, `set ... EX 60`, `zadd`. Return 204. Update `riders.last_seen_at` opportunistically at most once per 30 s (optional, documented).
+Validate lat ∈ [-90,90], lng ∈ [-180,180]. Authorize rider token whose rider row matches `:id`, or admin. Pipeline: `geoadd`, `set ... EX 60`, `zadd`. Return 200 `{ok:true}`. Update `riders.last_seen_at` opportunistically at most once per 30 s (optional, documented).
 
 - [ ] **Step 4: Run tests and commit** - PASS; `git commit -m "feat: high-frequency rider location ingestion with presence ttl"`.
 
@@ -748,7 +748,8 @@ it("is idempotent on replay", async () => {
 });
 it("rejects a forged webhook", async () => {
   const res = await postSigned(webhookFor(order, "evt_2"), { tamper: true });
-  expect(res.statusCode).toBe(401);                       // 400 also acceptable if documented; pick 401
+  expect(res.statusCode).toBe(400);
+  expect(res.json().error.code).toBe("INVALID_SIGNATURE");
   expect((await getOrderRow(order.id)).payment_status).toBe("pending");
 });
 it("rejects a replayed stale timestamp", async () => { /* signed 10 min ago → 400 STALE_TIMESTAMP */ });
@@ -919,7 +920,7 @@ it("eta includes the batch penalty", () => { /* +180s per extra stop */ });
 - Modify: `.env.example`
 
 **Interfaces:**
-- `Dockerfile`: multi-stage `node:24-alpine` - install, build, prune dev deps, run `node dist/src/server.js`; expose 3000; `CMD` starts the API and worker (one process, worker started in `server.ts`).
+- `Dockerfile`: multi-stage `node:24-alpine` - install, build, prune dev deps, run `node dist/server.js`; expose 3000; `CMD` starts the API and worker (one process, worker started in `server.ts`).
 - `scripts/smoke.ts --base-url <url>`: checks `/healthz`, `/docs/json`, eval actors, order create → pay webhook → accept → READY → offer → accept → track snapshot → support ask; prints PASS/FAIL per check and exits non-zero on failure.
 
 - [ ] **Step 1: Write the Dockerfile and build locally** - `docker build -t tomato-live .` → success; `docker run --env-file .env -p 3000:3000 tomato-live` → `/healthz` 200.
