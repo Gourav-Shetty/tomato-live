@@ -181,8 +181,8 @@ async function applyStatusChange(
  *
  * Throws `404 NOT_FOUND` for an unknown order, `403 FORBIDDEN` when the role
  * may not take the edge, and `409 ILLEGAL_TRANSITION` when the edge is not in
- * the table. A no-op re-post returns the order unchanged. A committed READY
- * triggers the dispatch seam after the transaction.
+ * the table. A no-op re-post returns the order unchanged. A READY (new or
+ * re-posted) triggers the dispatch seam after the transaction.
  */
 export async function changeStatus(
   deps: StatusDeps,
@@ -191,8 +191,16 @@ export async function changeStatus(
   actor: StatusActor,
 ): Promise<OrderJson> {
   const change = await applyStatusChange(deps, orderId, to, actor);
-  if (change.changed && to === "READY") {
-    await dispatchOnReady(orderId);
+  if (to === "READY") {
+    // Also fired on a same-status READY re-post: the per-order job id makes a
+    // duplicate enqueue a no-op, so re-posting is a free retry when an earlier
+    // enqueue failed. The status change is already committed either way, so a
+    // failed enqueue must never turn it into a 500 - the hook's owner logs it.
+    try {
+      await dispatchOnReady(orderId);
+    } catch {
+      // Intentionally swallowed: see above.
+    }
   }
   return change.order;
 }
