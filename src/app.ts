@@ -1,18 +1,23 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import jwt from "@fastify/jwt";
 import type { Pool } from "pg";
+import type { Redis } from "ioredis";
 import type { Config } from "./config.js";
 import { createPool } from "./db/pool.js";
+import { createRedis, closeRedis } from "./redis/client.js";
 import { authenticate } from "./auth/guards.js";
 import { authRoutes } from "./modules/auth/routes.js";
 import { evalRoutes } from "./modules/eval/routes.js";
 import { orderRoutes } from "./modules/orders/routes.js";
+import { riderRoutes } from "./modules/riders/routes.js";
 import { errorHandler, notFoundHandler, registerOpenApi } from "./errors.js";
 
 declare module "fastify" {
   interface FastifyInstance {
     /** Postgres pool owned by this app instance; closed with the app. */
     db: Pool;
+    /** Redis client owned by this app instance; closed with the app. */
+    redis: Redis;
   }
 }
 
@@ -25,7 +30,14 @@ export async function buildApp(config: Config): Promise<FastifyInstance> {
 
   const db = createPool(config.databaseUrl);
   app.decorate("db", db);
+  // Connecting is not awaited: an unreachable Redis must not stop the app from
+  // starting or answering health checks. Errors are logged, not thrown.
+  const redis = createRedis(config.redisUrl, (error) => {
+    app.log.warn({ err: error }, "redis connection error");
+  });
+  app.decorate("redis", redis);
   app.addHook("onClose", async () => {
+    await closeRedis(redis);
     await db.end();
   });
 
@@ -40,6 +52,7 @@ export async function buildApp(config: Config): Promise<FastifyInstance> {
   app.get("/healthz", async () => ({ status: "ok" }));
   await app.register(authRoutes, { prefix: "/api/auth" });
   await app.register(orderRoutes, { prefix: "/api/orders" });
+  await app.register(riderRoutes, { prefix: "/api/riders" });
   if (config.evalMode) {
     await app.register(evalRoutes, { prefix: "/api/eval" });
   }
