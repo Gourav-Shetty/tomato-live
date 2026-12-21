@@ -1,7 +1,8 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { requireRole } from "../../auth/guards.js";
 import { AppError } from "../../errors.js";
 import { parseCoordinates, recordPing, type LocationBody } from "./locationService.js";
+import { listPendingOffers } from "./offersService.js";
 
 const UUID_PATTERN =
   "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
@@ -27,6 +28,26 @@ const locationBodySchema = {
 } as const;
 
 /**
+ * Resolve `:id` to a rider and allow only its owning rider or an admin.
+ * Shared by the rider-scoped routes.
+ */
+async function authorizeRider(
+  app: FastifyInstance,
+  request: FastifyRequest<{ Params: { id: string } }>,
+): Promise<void> {
+  // `:id` is riders.id; the token subject is the rider's user id.
+  const rider = await app.db.query<{ user_id: string }>("SELECT user_id FROM riders WHERE id = $1", [
+    request.params.id,
+  ]);
+  if (rider.rowCount === 0) {
+    throw new AppError("NOT_FOUND", 404, "Rider not found");
+  }
+  if (request.user.role !== "admin" && rider.rows[0].user_id !== request.user.sub) {
+    throw new AppError("FORBIDDEN", 403, "Forbidden");
+  }
+}
+
+/**
  * Rider routes, registered under `/api/riders`. A ping is high frequency, so
  * it only writes Redis; Postgres holds the rider profile used for authz.
  */
@@ -43,17 +64,7 @@ export async function riderRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (request, reply) => {
-      // `:id` is riders.id; the token subject is the rider's user id.
-      const rider = await app.db.query<{ user_id: string }>(
-        "SELECT user_id FROM riders WHERE id = $1",
-        [request.params.id],
-      );
-      if (rider.rowCount === 0) {
-        throw new AppError("NOT_FOUND", 404, "Rider not found");
-      }
-      if (request.user.role !== "admin" && rider.rows[0].user_id !== request.user.sub) {
-        throw new AppError("FORBIDDEN", 403, "Forbidden");
-      }
+      await authorizeRider(app, request);
 
       const { lat, lng } = parseCoordinates(request.body);
       // Deliberately no riders.last_seen_at write: the Redis presence TTL is the
@@ -61,6 +72,22 @@ export async function riderRoutes(app: FastifyInstance): Promise<void> {
       // trip (the brief makes the Postgres update optional).
       await recordPing(app.redis, request.params.id, lat, lng, new Date());
       return reply.code(200).send({ ok: true });
+    },
+  );
+
+  app.get<{ Params: { id: string } }>(
+    "/:id/offers",
+    {
+      preHandler: [app.authenticate, requireRole("rider", "admin")],
+      schema: {
+        tags: ["riders"],
+        summary: "List a rider's pending offers",
+        params: riderParamsSchema,
+      },
+    },
+    async (request) => {
+      await authorizeRider(app, request);
+      return listPendingOffers({ db: app.db }, request.params.id);
     },
   );
 }
