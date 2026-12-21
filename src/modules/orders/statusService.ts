@@ -1,0 +1,198 @@
+import type { Pool, PoolClient } from "pg";
+import { AppError } from "../../errors.js";
+import type { Role } from "../../auth/guards.js";
+import {
+  serializeOrder,
+  type OrderItemRow,
+  type OrderJson,
+  type OrderRow,
+} from "./serializer.js";
+import {
+  assertPaymentAllows,
+  canTransition,
+  type OrderStatus,
+  type TransitionActor,
+} from "./stateMachine.js";
+
+/**
+ * Applies a status change to an order: lock, authorize, gate, record, update.
+ *
+ * All correctness lives in one Postgres transaction with `SELECT ... FOR UPDATE`
+ * on the order row, so concurrent transitions serialize instead of racing.
+ */
+
+/** The caller, from the JWT: user id plus role. */
+export type StatusActor = { userId: string; role: Role };
+
+/** What the service needs from the app. */
+export type StatusDeps = { db: Pool };
+
+/** Called after an order commits as READY; Task 12 points it at the queue. */
+export type DispatchOnReady = (orderId: string) => Promise<void>;
+
+/**
+ * Dispatch seam.
+ *
+ * No-op in Task 7: an order that becomes READY is not offered to riders yet.
+ * Task 12 calls `setDispatchOnReady` with the BullMQ enqueue.
+ */
+export let dispatchOnReady: DispatchOnReady = async () => {
+  // Intentionally empty until the dispatch queue exists.
+};
+
+/** Replace the READY hook; Task 12 wires the dispatch queue here. */
+export function setDispatchOnReady(fn: DispatchOnReady): void {
+  dispatchOnReady = fn;
+}
+
+/** An `orders` row plus the payment flag the gate reads. */
+type OrderStateRow = OrderRow & { payment_status: string };
+
+/** One transaction's outcome: the order JSON, and whether anything changed. */
+type StatusChange = { order: OrderJson; changed: boolean };
+
+async function loadItems(client: PoolClient, orderId: string): Promise<OrderItemRow[]> {
+  const res = await client.query<OrderItemRow>(
+    "SELECT name, qty, unit_price_cents FROM order_items WHERE order_id = $1",
+    [orderId],
+  );
+  return res.rows;
+}
+
+/**
+ * Resolve who the caller is relative to this order. Restaurant ownership and
+ * rider assignment are looked up in Postgres; the customer check is an id
+ * comparison.
+ */
+async function loadActorContext(
+  client: PoolClient,
+  order: OrderStateRow,
+  actor: StatusActor,
+): Promise<TransitionActor> {
+  let isRestaurantOwner = false;
+  let isAssignedRider = false;
+
+  if (actor.role === "restaurant") {
+    const res = await client.query(
+      "SELECT 1 FROM restaurants WHERE id = $1 AND user_id = $2",
+      [order.restaurant_id, actor.userId],
+    );
+    isRestaurantOwner = (res.rowCount ?? 0) > 0;
+  } else if (actor.role === "rider" && order.rider_id !== null) {
+    const res = await client.query("SELECT 1 FROM riders WHERE id = $1 AND user_id = $2", [
+      order.rider_id,
+      actor.userId,
+    ]);
+    isAssignedRider = (res.rowCount ?? 0) > 0;
+  }
+
+  return {
+    role: actor.role,
+    isAssignedRider,
+    isRestaurantOwner,
+    isOrderCustomer: order.customer_id === actor.userId,
+  };
+}
+
+/** Anyone with a stake in the order; an idempotent re-post is theirs to make. */
+function isParticipant(context: TransitionActor): boolean {
+  return (
+    context.role === "admin" ||
+    context.isOrderCustomer ||
+    context.isRestaurantOwner ||
+    context.isAssignedRider
+  );
+}
+
+async function applyStatusChange(
+  deps: StatusDeps,
+  orderId: string,
+  to: OrderStatus,
+  actor: StatusActor,
+): Promise<StatusChange> {
+  const client = await deps.db.connect();
+  try {
+    await client.query("BEGIN");
+
+    const locked = await client.query<OrderStateRow>(
+      `SELECT id, customer_id, restaurant_id, status, payment_status, total_cents,
+              delivery_lat, delivery_lng, rider_id, created_at
+         FROM orders
+        WHERE id = $1
+        FOR UPDATE`,
+      [orderId],
+    );
+    if (locked.rowCount === 0) {
+      throw new AppError("NOT_FOUND", 404, "Order not found", { order_id: orderId });
+    }
+
+    const order = locked.rows[0];
+    const from = order.status as OrderStatus;
+    const items = await loadItems(client, orderId);
+    const context = await loadActorContext(client, order, actor);
+
+    // Re-posting the current status is a 200 no-op: no event, no update.
+    if (from === to) {
+      if (!isParticipant(context)) {
+        throw new AppError("FORBIDDEN", 403, "Forbidden", { order_id: orderId });
+      }
+      await client.query("COMMIT");
+      return { order: serializeOrder(order, items), changed: false };
+    }
+
+    const transition = canTransition(from, to, context);
+    if (!transition.ok) {
+      throw new AppError(
+        transition.code,
+        transition.code === "FORBIDDEN" ? 403 : 409,
+        transition.message,
+        { from, to },
+      );
+    }
+
+    assertPaymentAllows(order, to);
+
+    const updated = await client.query<OrderRow>(
+      `UPDATE orders
+          SET status = $2, updated_at = now(), version = version + 1
+        WHERE id = $1
+        RETURNING id, customer_id, restaurant_id, status, total_cents,
+                  delivery_lat, delivery_lng, rider_id, created_at`,
+      [orderId, to],
+    );
+    await client.query(
+      `INSERT INTO order_events (order_id, from_status, to_status, actor_id)
+       VALUES ($1, $2, $3, $4)`,
+      [orderId, from, to, actor.userId],
+    );
+
+    await client.query("COMMIT");
+    return { order: serializeOrder(updated.rows[0], items), changed: true };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Move `orderId` to `to` on behalf of `actor` and return the order JSON.
+ *
+ * Throws `404 NOT_FOUND` for an unknown order, `403 FORBIDDEN` when the role
+ * may not take the edge, and `409 ILLEGAL_TRANSITION` when the edge is not in
+ * the table. A no-op re-post returns the order unchanged. A committed READY
+ * triggers the dispatch seam after the transaction.
+ */
+export async function changeStatus(
+  deps: StatusDeps,
+  orderId: string,
+  to: OrderStatus,
+  actor: StatusActor,
+): Promise<OrderJson> {
+  const change = await applyStatusChange(deps, orderId, to, actor);
+  if (change.changed && to === "READY") {
+    await dispatchOnReady(orderId);
+  }
+  return change.order;
+}

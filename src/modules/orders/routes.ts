@@ -1,6 +1,8 @@
 import type { FastifyInstance } from "fastify";
 import { requireRole } from "../../auth/guards.js";
 import { createOrder, type CreateOrderInput } from "./service.js";
+import { changeStatus } from "./statusService.js";
+import { ORDER_STATUSES, type OrderStatus } from "./stateMachine.js";
 
 const itemSchema = {
   type: "object",
@@ -40,6 +42,22 @@ const createOrderBodySchema = {
   anyOf: [{ required: ["restaurant_id"] }, { required: ["restaurantId"] }],
 } as const;
 
+const orderParamsSchema = {
+  type: "object",
+  required: ["id"],
+  properties: {
+    id: { type: "string", pattern: UUID_PATTERN },
+  },
+} as const;
+
+const changeStatusBodySchema = {
+  type: "object",
+  required: ["status"],
+  properties: {
+    status: { type: "string", enum: [...ORDER_STATUSES] },
+  },
+} as const;
+
 /**
  * Order routes, registered under `/api/orders`. Placing an order is the
  * customer's entry point; the `Idempotency-Key` header is optional and, when
@@ -62,5 +80,24 @@ export async function orderRoutes(app: FastifyInstance): Promise<void> {
       const { order } = await createOrder({ db: app.db }, request.user.sub, request.body, key);
       return reply.code(200).send(order);
     },
+  );
+
+  app.post<{ Params: { id: string }; Body: { status: OrderStatus } }>(
+    "/:id/status",
+    {
+      // Any authenticated role may ask; the state machine decides who may act.
+      preHandler: [app.authenticate],
+      schema: {
+        tags: ["orders"],
+        summary: "Change an order's status",
+        params: orderParamsSchema,
+        body: changeStatusBodySchema,
+      },
+    },
+    async (request) =>
+      changeStatus({ db: app.db }, request.params.id, request.body.status, {
+        userId: request.user.sub,
+        role: request.user.role,
+      }),
   );
 }
