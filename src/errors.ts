@@ -58,6 +58,15 @@ export function errorHandler(error: FastifyError, request: FastifyRequest, reply
     return;
   }
 
+  // Client errors (malformed JSON, unsupported media type, rate limit, ...)
+  // keep their 4xx status and code: they are the client's mistake, not an
+  // outage. 5xx or missing status codes stay masked below.
+  const statusCode = error.statusCode;
+  if (typeof statusCode === "number" && statusCode >= 400 && statusCode < 500) {
+    void reply.code(statusCode).send(errorPayload(error.code ?? "BAD_REQUEST", error.message));
+    return;
+  }
+
   // Unknown errors: log the real cause, never leak it to the client.
   request.log.error(error);
   void reply.code(500).send(errorPayload("INTERNAL", "Internal server error"));
