@@ -766,7 +766,7 @@ it("parallel replays have a single effect", async () => {
 ```
 
 - [ ] **Step 2: Run to see them fail** - `npm test -- process` → FAIL.
-- [ ] **Step 3: Implement** the flow from spec section 12: verify → parse → handle only `payment.succeeded` → transaction `INSERT webhook_events ... ON CONFLICT DO NOTHING`; if not inserted return duplicate; check order exists; check `amountMatches` else 400 `CONFLICT`; insert payment; set `payment_status='paid'`; after commit publish `order_paid`. Wire the 402 gate into `ACCEPTED` and the paid check into dispatch.
+- [ ] **Step 3: Implement** the flow from spec section 12: verify → parse → handle only `payment.succeeded` → transaction `INSERT webhook_events ... ON CONFLICT DO NOTHING`; if not inserted return duplicate; check order exists; check `amountMatches` else 400 `CONFLICT`; insert payment with `status='paid'`; set `payment_status='paid'`; after commit publish `order_paid`. Wire the 402 gate into `ACCEPTED` and the paid check into dispatch.
 - [ ] **Step 4: Run tests and commit** - PASS; `git commit -m "feat: idempotent signed payment webhook and payment gating"`.
 
 ---
