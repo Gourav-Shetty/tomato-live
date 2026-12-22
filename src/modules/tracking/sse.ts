@@ -3,10 +3,11 @@ import type { Redis } from "ioredis";
 import { authenticate } from "../../auth/guards.js";
 import { closeRedis } from "../../redis/client.js";
 import { getOrder } from "../orders/service.js";
-import type { OrderJson } from "../orders/serializer.js";
+import type { OrderJson, OrderRow } from "../orders/serializer.js";
 import { onlineKey, RIDERS_GEO_KEY, RIDERS_LAST_PING_KEY } from "../riders/presence.js";
 import {
   AVG_SPEED_KMH,
+  estimateEtaSeconds,
   HANDOFF_BUFFER_SEC,
   haversineMeters,
   PREP_BUFFER_SEC,
@@ -88,29 +89,6 @@ export function haversineKm(a: Point, b: Point): number {
   return haversineMeters(a, b) / 1000;
 }
 
-/**
- * ETA in seconds for one order, straight-line distance over the average speed
- * plus the prep buffer before pickup or the handoff buffer after it. `null`
- * when there is nothing to estimate from (no rider position, no target).
- */
-export function computeEtaSeconds(input: {
-  status: string;
-  rider: Point | null;
-  restaurant: Point;
-  delivery: Point | null;
-}): number | null {
-  const { status, rider, restaurant, delivery } = input;
-  if (status === "DELIVERED") return 0;
-  if (status === "CANCELLED" || rider === null) return null;
-
-  const pickedUp = status === "PICKED_UP";
-  const target = pickedUp ? delivery : restaurant;
-  if (target === null) return null;
-
-  const travelSec = (haversineKm(rider, target) / AVG_SPEED_KMH) * 3600;
-  return Math.round(travelSec + (pickedUp ? HANDOFF_BUFFER_SEC : PREP_BUFFER_SEC));
-}
-
 /** Rider fields the snapshot exposes. */
 export type RiderSummary = {
   id: string;
@@ -149,19 +127,34 @@ async function loadRiderSummary(app: FastifyInstance, riderId: string): Promise<
   };
 }
 
+/** The order row the snapshot query returns, with its ETA inputs. */
+type SnapshotRow = OrderRow & {
+  restaurant_lat: number;
+  restaurant_lng: number;
+  /** Active deliveries sharing this order's batch group (0 when unassigned). */
+  batch_size: number;
+};
+
 /** The `snapshot` payload: order status, rider summary and current ETA. */
 export async function buildSnapshot(
   app: FastifyInstance,
   order: OrderJson,
 ): Promise<Record<string, unknown>> {
-  const coords = await app.db.query<{
-    restaurant_lat: number;
-    restaurant_lng: number;
-    delivery_lat: number | null;
-    delivery_lng: number | null;
-  }>(
-    `SELECT r.lat AS restaurant_lat, r.lng AS restaurant_lng,
-            o.delivery_lat, o.delivery_lng
+  // One query for everything the ETA needs, including the batch size: the
+  // same window-free count the live `eta` events derive from deliveries.
+  const coords = await app.db.query<SnapshotRow>(
+    `SELECT o.id, o.customer_id, o.restaurant_id, o.status, o.total_cents,
+            o.delivery_lat, o.delivery_lng, o.rider_id, o.created_at,
+            r.lat AS restaurant_lat, r.lng AS restaurant_lng,
+            (SELECT count(*)::int
+               FROM deliveries d
+              WHERE d.rider_id = o.rider_id
+                AND d.status IN ('assigned', 'picked_up')
+                AND d.batch_group_id IS NOT DISTINCT FROM (
+                  SELECT mine.batch_group_id
+                    FROM deliveries mine
+                   WHERE mine.order_id = o.id
+                )) AS batch_size
        FROM orders o
        JOIN restaurants r ON r.id = o.restaurant_id
       WHERE o.id = $1`,
@@ -174,23 +167,27 @@ export async function buildSnapshot(
     rider !== null && rider.lat !== null && rider.lng !== null
       ? { lat: rider.lat, lng: rider.lng }
       : null;
-  const restaurant: Point | null = row
-    ? { lat: row.restaurant_lat, lng: row.restaurant_lng }
-    : null;
-  const delivery: Point | null =
-    row && row.delivery_lat !== null && row.delivery_lng !== null
-      ? { lat: row.delivery_lat, lng: row.delivery_lng }
-      : null;
 
-  return {
-    order_id: order.id,
-    status: order.status,
-    rider,
-    eta_seconds:
-      restaurant === null
-        ? null
-        : computeEtaSeconds({ status: order.status, rider: riderPoint, restaurant, delivery }),
-  };
+  let etaSeconds: number | null = null;
+  if (row !== undefined) {
+    const restaurant: Point = { lat: row.restaurant_lat, lng: row.restaurant_lng };
+    // Delivery coordinates are set on creation; fall back to the restaurant
+    // so a malformed order still gets a usable estimate instead of null.
+    const customer: Point =
+      row.delivery_lat !== null && row.delivery_lng !== null
+        ? { lat: row.delivery_lat, lng: row.delivery_lng }
+        : restaurant;
+    etaSeconds = estimateEtaSeconds({
+      order: row,
+      rider: riderPoint,
+      restaurant,
+      customer,
+      now: new Date(),
+      batchStops: Math.max(0, row.batch_size - 1),
+    });
+  }
+
+  return { order_id: order.id, status: order.status, rider, eta_seconds: etaSeconds };
 }
 
 /** Headers every SSE proxy needs to see to stop buffering the stream. */

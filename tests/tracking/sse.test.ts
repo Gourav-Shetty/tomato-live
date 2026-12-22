@@ -23,6 +23,12 @@ import {
   type FrameSink,
 } from "../../src/modules/tracking/sse.js";
 import { publishOrderEvent } from "../../src/modules/tracking/pubsub.js";
+import { publishLiveTracking } from "../../src/modules/riders/locationService.js";
+import {
+  BATCH_STOP_PENALTY_SEC,
+  HANDOFF_BUFFER_SEC,
+  haversineMeters,
+} from "../../src/modules/tracking/eta.js";
 
 /**
  * SSE tracking gateway tests.
@@ -290,6 +296,87 @@ describe("GET /api/orders/:id/track", () => {
       // Cleanup is only finished after unsubscribe and the subscriber quit.
       await vi.waitFor(() => expect(activeTrackingStreams()).toBe(0));
     }
+  });
+
+  it("includes the batch penalty in the snapshot eta, matching the live event", async () => {
+    const orderId = await createOrder();
+    const riderPoint = { lat: 12.98, lng: 77.6 };
+    const customerPoint = { lat: 12.981, lng: 77.6 };
+    const batchGroup = randomUUID();
+
+    // A rider carrying two batched deliveries: this order, picked up, plus a
+    // second active order in the same batch group.
+    const riderUserId = await insertUser("rider");
+    const riderId = (
+      await app.db.query<{ id: string }>(
+        "INSERT INTO riders (user_id, capacity, status) VALUES ($1, 2, 'available') RETURNING id",
+        [riderUserId],
+      )
+    ).rows[0].id;
+    await app.db.query(
+      `UPDATE orders SET status = 'PICKED_UP', rider_id = $2,
+                          delivery_lat = $3, delivery_lng = $4
+        WHERE id = $1`,
+      [orderId, riderId, customerPoint.lat, customerPoint.lng],
+    );
+    await app.db.query(
+      `INSERT INTO deliveries (order_id, rider_id, status, batch_group_id)
+       VALUES ($1, $2, 'assigned', $3)`,
+      [orderId, riderId, batchGroup],
+    );
+    const secondOrderId = randomUUID();
+    await app.db.query(
+      `INSERT INTO orders (id, customer_id, restaurant_id, status, total_cents, rider_id)
+       VALUES ($1, $2, $3, 'PICKED_UP', 1000, $4)`,
+      [secondOrderId, customerId, restaurantId, riderId],
+    );
+    await app.db.query(
+      `INSERT INTO deliveries (order_id, rider_id, status, batch_group_id)
+       VALUES ($1, $2, 'assigned', $3)`,
+      [secondOrderId, riderId, batchGroup],
+    );
+    await app.redis.geoadd("riders:geo", riderPoint.lng, riderPoint.lat, riderId);
+
+    const controller = new AbortController();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      const res = await fetch(`${origin}/api/orders/${orderId}/track`, {
+        headers: { authorization: `Bearer ${customerToken}` },
+        signal: controller.signal,
+      });
+      expect(res.status).toBe(200);
+      reader = res.body!.getReader();
+      const frames = createFrameReader(reader);
+
+      // The snapshot opens the stream; its ETA must already count the second
+      // stop, otherwise it would visibly jump when the first ping event lands.
+      const snapshot = await frames.next();
+      expect(snapshot.type).toBe("snapshot");
+      const expected = Math.round(
+        haversineMeters(riderPoint, customerPoint) / 5 +
+          HANDOFF_BUFFER_SEC +
+          BATCH_STOP_PENALTY_SEC,
+      );
+      expect((snapshot.data as { eta_seconds: number }).eta_seconds).toBe(expected);
+
+      // The live event for the same rider must agree with the snapshot.
+      await publishLiveTracking(
+        { db: app.db, redis: app.redis },
+        riderId,
+        riderPoint,
+        new Date(),
+      );
+      const location = await frames.next();
+      expect(location.type).toBe("rider_location");
+      const liveEta = await frames.next();
+      expect(liveEta.type).toBe("eta");
+      expect((liveEta.data as { eta_seconds: number }).eta_seconds).toBe(expected);
+    } finally {
+      const settled = reader?.read().catch(() => ({ done: true }));
+      controller.abort();
+      await settled;
+    }
+    await vi.waitFor(() => expect(activeTrackingStreams()).toBe(0));
   });
 
   it("accepts the token as a query parameter", async () => {
