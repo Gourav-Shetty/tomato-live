@@ -5,7 +5,8 @@ import { buildApp } from "../../src/app.js";
 import { loadConfig } from "../../src/config.js";
 import { signToken, type Role } from "../../src/auth/guards.js";
 import type { OrderRow } from "../../src/modules/orders/serializer.js";
-import { RIDERS_LAST_PING_KEY } from "../../src/modules/riders/presence.js";
+import { sweepOfflineRiders } from "../../src/modules/riders/offlineSweeper.js";
+import { RIDERS_GEO_KEY, RIDERS_LAST_PING_KEY } from "../../src/modules/riders/presence.js";
 import {
   classifyDelay,
   DELAY_THRESHOLDS,
@@ -208,6 +209,38 @@ describe("classifyDelay", () => {
     expect(result.confidence).toBe(0);
   });
 
+  it("does not report slow prep on a delivered order", () => {
+    const result = classifyDelay({
+      order: order({ status: "DELIVERED", created_at: minutesAgo(90) }),
+      events: [
+        event("PLACED", 90),
+        event("ACCEPTED", 80, "PLACED"),
+        event("READY", 40, "ACCEPTED"),
+        event("PICKED_UP", 30, "READY"),
+        event("DELIVERED", 10, "PICKED_UP"),
+      ],
+      now,
+    });
+    expect(result.reason).toBe("UNKNOWN");
+    expect(result.confidence).toBe(0);
+  });
+
+  it("treats an assigned rider with no presence as delayed", () => {
+    const result = classifyDelay({
+      order: order({ status: "PICKED_UP", rider_id: RIDER_ID, created_at: minutesAgo(45) }),
+      events: [
+        event("PLACED", 45),
+        event("ACCEPTED", 40, "PLACED"),
+        event("READY", 35, "ACCEPTED"),
+        event("PICKED_UP", 10, "READY"),
+      ],
+      riderOnline: false,
+      now,
+    });
+    expect(result.reason).toBe("RIDER_DELAYED");
+    expect(result.evidence.join(" | ")).toContain("rider offline");
+  });
+
   it("exposes the thresholds it classifies against", () => {
     expect(DELAY_THRESHOLDS).toMatchObject({
       paymentGraceMs: 5 * MINUTE,
@@ -317,7 +350,7 @@ describe("POST /api/ops/classify-delay", () => {
     expect(res.json().evidence.join(" | ")).toContain("payment_status pending");
   });
 
-  it("reads the rider's last ping from Redis for a picked-up order", async () => {
+  it("classifies a picked-up order whose silent rider was swept offline", async () => {
     const riderId = randomUUID();
     const riderUserId = await insertUser("rider");
     await stores.db.query(
@@ -333,7 +366,13 @@ describe("POST /api/ops/classify-delay", () => {
       "INSERT INTO order_events (order_id, from_status, to_status, created_at) VALUES ($1, 'READY', 'PICKED_UP', $2)",
       [orderId, new Date(Date.now() - 10 * MINUTE)],
     );
+    // The rider pinged 3 minutes ago: its presence key has long expired, so
+    // the offline sweeper prunes it from the ping index before ops asks.
+    await stores.redis.geoadd(RIDERS_GEO_KEY, 77.59, 12.97, riderId);
     await stores.redis.zadd(RIDERS_LAST_PING_KEY, Date.now() - 3 * MINUTE, riderId);
+    const swept = await sweepOfflineRiders({ redis: stores.redis, db: stores.db, now: new Date() });
+    expect(swept).toContain(riderId);
+    expect(await stores.redis.zscore(RIDERS_LAST_PING_KEY, riderId)).toBeNull();
 
     const res = await classify(adminToken, { order_id: orderId });
 

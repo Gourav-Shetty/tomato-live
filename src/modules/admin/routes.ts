@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { requireRole } from "../../auth/guards.js";
 import { AppError } from "../../errors.js";
-import { RIDERS_LAST_PING_KEY } from "../riders/presence.js";
+import { RIDERS_LAST_PING_KEY, isOnline } from "../riders/presence.js";
 import {
   classifyDelay,
   type DelayOrder,
@@ -59,11 +59,15 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
         [orderId],
       );
 
-      // Rider liveness lives in Redis (a ping sets this ZSET score), not in
-      // riders.last_seen_at, which the hot path deliberately does not write.
+      // Rider liveness lives in Redis. Presence (a TTL key) is the source of
+      // truth: the offline sweeper prunes riders:last_ping once it expires, so
+      // both are read here - presence says whether the rider is online, the
+      // ping score says when it was last seen.
       const riderId = order.rows[0].rider_id;
       let riderLastSeen: Date | undefined;
+      let riderOnline: boolean | undefined;
       if (riderId !== null) {
+        riderOnline = await isOnline(app.redis, riderId);
         const score = await app.redis.zscore(RIDERS_LAST_PING_KEY, riderId);
         if (score !== null) riderLastSeen = new Date(Number(score));
       }
@@ -72,6 +76,7 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
         order: order.rows[0],
         events: events.rows,
         riderLastSeen,
+        riderOnline,
         now: new Date(),
       });
     },

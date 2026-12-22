@@ -43,8 +43,18 @@ export type DelayOrder = OrderRow & { payment_status?: string };
 export type ClassifyDelayInput = {
   order: DelayOrder;
   events: OrderEvent[];
-  /** Last rider ping, from the Redis presence index when available. */
+  /**
+   * Last rider ping, when the ping index still has one. The offline sweeper
+   * prunes expired riders from that index, so this is a bonus signal, not the
+   * source of truth for liveness.
+   */
   riderLastSeen?: Date;
+  /**
+   * Whether the assigned rider currently has a presence key. `false` means
+   * offline (expired TTL or swept), which is itself evidence of a rider delay.
+   * Optional so callers without Redis state still type-check.
+   */
+  riderOnline?: boolean;
   now: Date;
 };
 
@@ -116,17 +126,25 @@ function statusSince(order: DelayOrder, events: OrderEvent[], nowMs: number): nu
  * missing rider. A healthy or finished order is `UNKNOWN` with confidence 0.
  */
 export function classifyDelay(input: ClassifyDelayInput): DelayClassification {
-  const { order, events, riderLastSeen, now } = input;
+  const { order, events, riderLastSeen, riderOnline, now } = input;
   const nowMs = now.getTime();
   const placedAt = latestEvent(events, "PLACED")?.created_at ?? order.created_at;
   const ageMs = Math.max(0, nowMs - toMillis(placedAt));
 
-  // 1. PAYMENT_PENDING: unpaid well after placement. Terminal orders are done
-  //    with the question, so they never report a payment delay.
+  // A finished order is never late: nothing below applies once it is delivered
+  // or cancelled, however slow the earlier legs were.
+  if (TERMINAL_STATUSES.has(order.status)) {
+    return {
+      reason: "UNKNOWN",
+      confidence: 0,
+      evidence: [`order ${order.status} for ${formatDuration(ageMs)}; no delay rule matched`],
+    };
+  }
+
+  // 1. PAYMENT_PENDING: unpaid well after placement.
   if (
     order.payment_status !== undefined &&
     order.payment_status !== "paid" &&
-    !TERMINAL_STATUSES.has(order.status) &&
     ageMs >= DELAY_THRESHOLDS.paymentGraceMs
   ) {
     return {
@@ -171,30 +189,39 @@ export function classifyDelay(input: ClassifyDelayInput): DelayClassification {
     }
   }
 
-  // 4. RIDER_DELAYED: a rider is assigned for an active leg but has gone
-  //    silent past the presence window.
+  // 4. RIDER_DELAYED: a rider is assigned for an active leg but is silent
+  //    past the presence window, or has no presence at all. The sweeper prunes
+  //    the ping index once presence expires, so "offline" must count even
+  //    without a last-ping timestamp.
   const silentForMs =
     riderLastSeen !== undefined ? Math.max(0, nowMs - riderLastSeen.getTime()) : undefined;
   const riderOnActiveLeg =
     order.rider_id !== null && (order.status === "READY" || order.status === "PICKED_UP");
-  if (
-    riderOnActiveLeg &&
-    silentForMs !== undefined &&
-    silentForMs > DELAY_THRESHOLDS.riderSilentMs
-  ) {
-    return {
-      reason: "RIDER_DELAYED",
-      confidence: 0.7,
-      evidence: [
-        `${order.status} for ${formatDuration(statusSince(order, events, nowMs))} with rider silent for ${formatDuration(silentForMs)} (offline after ${formatDuration(DELAY_THRESHOLDS.riderSilentMs)})`,
-      ],
-    };
+  if (riderOnActiveLeg) {
+    const silenceEvidence =
+      riderOnline === false
+        ? silentForMs !== undefined
+          ? `rider offline (last ping ${formatDuration(silentForMs)} ago)`
+          : "rider offline (no ping recorded)"
+        : silentForMs !== undefined && silentForMs > DELAY_THRESHOLDS.riderSilentMs
+          ? `rider silent for ${formatDuration(silentForMs)} (offline after ${formatDuration(DELAY_THRESHOLDS.riderSilentMs)})`
+          : undefined;
+    if (silenceEvidence !== undefined) {
+      return {
+        reason: "RIDER_DELAYED",
+        confidence: 0.7,
+        evidence: [
+          `${order.status} for ${formatDuration(statusSince(order, events, nowMs))} with ${silenceEvidence}`,
+        ],
+      };
+    }
   }
 
   // 5. TRAFFIC: picked up long ago, yet the rider is still pinging, so the
-  //    delay is on the road rather than the rider being silent.
+  //    delay is on the road rather than the rider being silent or offline.
   if (
     order.status === "PICKED_UP" &&
+    riderOnline !== false &&
     silentForMs !== undefined &&
     silentForMs <= DELAY_THRESHOLDS.riderSilentMs
   ) {
