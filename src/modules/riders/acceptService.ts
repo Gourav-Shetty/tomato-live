@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Queue } from "bullmq";
 import type { Redis } from "ioredis";
 import type { Pool, PoolClient } from "pg";
@@ -199,9 +200,32 @@ async function acceptInTransaction(
     };
   }
 
+  // Batch bookkeeping, decided under the rider lock so concurrent accepts for
+  // one rider cannot create two groups: a second active delivery joins (or
+  // starts) the rider's batch group. A rider with nothing active stays
+  // ungrouped. This never gates the accept: capacity was already checked.
+  let batchGroupId: string | null = null;
+  if (active.rows[0].active > 0) {
+    const existing = await client.query<{ batch_group_id: string | null }>(
+      `SELECT batch_group_id FROM deliveries
+        WHERE rider_id = $1 AND status IN ('assigned', 'picked_up')
+        ORDER BY assigned_at
+        LIMIT 1`,
+      [riderId],
+    );
+    batchGroupId = existing.rows[0]?.batch_group_id ?? randomUUID();
+    await client.query(
+      `UPDATE deliveries SET batch_group_id = $2
+        WHERE rider_id = $1 AND status IN ('assigned', 'picked_up')
+          AND batch_group_id IS DISTINCT FROM $2`,
+      [riderId, batchGroupId],
+    );
+  }
+
   const delivery = await client.query<{ id: string }>(
-    "INSERT INTO deliveries (order_id, rider_id, status) VALUES ($1, $2, 'assigned') RETURNING id",
-    [order.id, riderId],
+    `INSERT INTO deliveries (order_id, rider_id, status, batch_group_id)
+     VALUES ($1, $2, 'assigned', $3) RETURNING id`,
+    [order.id, riderId, batchGroupId],
   );
   await client.query(
     "UPDATE orders SET rider_id = $2, updated_at = now(), version = version + 1 WHERE id = $1",

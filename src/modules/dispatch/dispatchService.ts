@@ -3,6 +3,7 @@ import type { Queue } from "bullmq";
 import type { Redis } from "ioredis";
 import type { Pool, PoolClient } from "pg";
 import { onlineKey, RIDERS_GEO_KEY } from "../riders/presence.js";
+import { haversineMeters, type LatLng } from "../tracking/eta.js";
 import { publishEvent } from "../tracking/pubsub.js";
 import {
   DISPATCH_JOB_NAME,
@@ -49,6 +50,11 @@ const GEO_CANDIDATE_COUNT = 50;
 /** Retry sequence keys are disposable; one day is far longer than an order. */
 const RETRY_SEQUENCE_TTL_SEC = 86_400;
 
+/** A batched pickup must be this close to the rider's current route. */
+export const BATCH_MAX_RESTAURANT_KM = 1.5;
+/** A batch stop may add at most this much distance to the current route. */
+export const BATCH_MAX_DETOUR_KM = 2;
+
 /** The order fields the decision reads, joined with the restaurant position. */
 type LockedOrder = {
   id: string;
@@ -68,6 +74,12 @@ type RiderFacts = {
   already_tried: boolean;
 };
 
+/** The stores a batch decision reads; the dispatch transaction client qualifies. */
+export type BatchDeps = { db: PoolClient; redis: Redis };
+
+/** The order a batch decision is for: its identity and pickup point. */
+export type BatchOrder = { id: string; restaurant: LatLng };
+
 /** What one run decided, before any side effects are attempted. */
 type Decision =
   | { kind: "skipped" }
@@ -81,6 +93,110 @@ function isUniqueViolation(error: unknown): boolean {
     error !== null &&
     (error as { code?: unknown }).code === "23505"
   );
+}
+
+/** Where a rider is right now, or `null` when Redis has no GEO entry. */
+async function riderPosition(redis: Redis, riderId: string): Promise<LatLng | null> {
+  const positions = await redis.geopos(RIDERS_GEO_KEY, riderId);
+  const geo = positions[0];
+  if (geo === undefined || geo === null) return null;
+  // GEO coordinates come back as [longitude, latitude] strings.
+  const lng = Number(geo[0]);
+  const lat = Number(geo[1]);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  return { lat, lng };
+}
+
+/** The delivery point of the rider's most recent active order, if it has one. */
+async function activeRouteTarget(client: PoolClient, riderId: string): Promise<LatLng | null> {
+  const res = await client.query<{ delivery_lat: number | null; delivery_lng: number | null }>(
+    `SELECT o.delivery_lat, o.delivery_lng
+       FROM deliveries d
+       JOIN orders o ON o.id = d.order_id
+      WHERE d.rider_id = $1
+        AND d.status IN ('assigned', 'picked_up')
+        AND o.delivery_lat IS NOT NULL
+        AND o.delivery_lng IS NOT NULL
+      ORDER BY d.assigned_at DESC
+      LIMIT 1`,
+    [riderId],
+  );
+  const row = res.rows[0];
+  if (row === undefined || row.delivery_lat === null || row.delivery_lng === null) return null;
+  return { lat: row.delivery_lat, lng: row.delivery_lng };
+}
+
+/**
+ * Pick a rider already carrying a delivery that the new order fits onto.
+ *
+ * A candidate must be online, have no pending offer, have not been tried for
+ * this order, keep a free slot, and already carry something. Its route
+ * position is its live GEO position when available, otherwise the delivery
+ * point of its active order; the new restaurant must sit within
+ * `BATCH_MAX_RESTAURANT_KM` and the insertion cost (the extra distance the
+ * stop adds to rider -> current stop) must stay under `BATCH_MAX_DETOUR_KM`.
+ *
+ * This only decides whom to offer; capacity is still enforced at accept, so a
+ * stale count here can never overfill a rider.
+ */
+export async function findBatchCandidate(
+  deps: BatchDeps,
+  order: BatchOrder,
+  candidates: string[],
+): Promise<string | null> {
+  if (candidates.length === 0) return null;
+
+  // Presence is a TTL key: batched EXISTS, one round trip for every candidate.
+  const presence = await deps.redis.mget(candidates.map(onlineKey));
+  const online = candidates.filter((_, index) => presence[index] !== null);
+  if (online.length === 0) return null;
+
+  const facts = await deps.db.query<RiderFacts>(
+    `SELECT r.id,
+            r.capacity,
+            (SELECT count(*) FROM deliveries d
+              WHERE d.rider_id = r.id AND d.status IN ('assigned', 'picked_up'))::int AS active,
+            EXISTS (SELECT 1 FROM offers o
+                     WHERE o.rider_id = r.id AND o.status = 'pending') AS has_pending_offer,
+            EXISTS (SELECT 1 FROM offers o
+                     WHERE o.order_id = $1 AND o.rider_id = r.id) AS already_tried
+       FROM riders r
+      WHERE r.id = ANY($2::uuid[])`,
+    [order.id, online],
+  );
+
+  let best: { riderId: string; restaurantKm: number } | null = null;
+  for (const rider of facts.rows) {
+    if (rider.has_pending_offer || rider.already_tried) continue;
+    // Batching needs something already on the route and room for one more.
+    if (rider.active === 0 || rider.active >= rider.capacity) continue;
+
+    const position = await riderPosition(deps.redis, rider.id);
+    const target = await activeRouteTarget(deps.db, rider.id);
+    const from = position ?? target;
+    if (from === null) continue; // No GEO position and no delivery point: unknowable.
+
+    const restaurantKm = haversineMeters(from, order.restaurant) / 1000;
+    if (restaurantKm > BATCH_MAX_RESTAURANT_KM) continue;
+
+    // Insertion cost: riding via the new pickup instead of straight to the
+    // current stop. With no known stop it degenerates to the round trip.
+    const to = target ?? from;
+    const detourKm = Math.max(
+      0,
+      (haversineMeters(from, order.restaurant) +
+        haversineMeters(order.restaurant, to) -
+        haversineMeters(from, to)) /
+        1000,
+    );
+    if (detourKm > BATCH_MAX_DETOUR_KM) continue;
+
+    // Several riders may fit; prefer the one closest to the new pickup.
+    if (best === null || restaurantKm < best.restaurantKm) {
+      best = { riderId: rider.id, restaurantKm };
+    }
+  }
+  return best?.riderId ?? null;
 }
 
 /**
@@ -125,6 +241,9 @@ async function pickRider(
     if (rider.has_pending_offer) continue;
     if (rider.already_tried) continue;
     if (rider.active >= rider.capacity) continue;
+    // A rider already carrying work is only reachable through the batch path,
+    // which applies the route-fit gate; the free-rider path stays free riders.
+    if (rider.active > 0) continue;
     return riderId;
   }
   return null;
@@ -182,22 +301,41 @@ async function planDispatch(
   );
   if ((pending.rowCount ?? 0) > 0) return { kind: "skipped" };
 
-  const radiusKm = deps.radiusKm ?? DEFAULT_RADIUS_KM;
-  const rawCandidates = await deps.redis.geosearch(
-    RIDERS_GEO_KEY,
-    "FROMLONLAT",
-    order.restaurant_lng,
-    order.restaurant_lat,
-    "BYRADIUS",
-    radiusKm,
-    "km",
-    "ASC",
-    "COUNT",
-    GEO_CANDIDATE_COUNT,
+  // Batch first: a rider already carrying a nearby delivery is a better
+  // offer than a free rider, because the extra stop is almost on the way.
+  // Only riders with active deliveries are batch candidates; the route-fit
+  // check inside rejects any order that is not actually on their way.
+  const carrying = await client.query<{ rider_id: string }>(
+    `SELECT DISTINCT rider_id FROM deliveries
+      WHERE status IN ('assigned', 'picked_up')`,
   );
-  const candidates = (rawCandidates as unknown[]).map((member) => String(member));
+  let riderId = await findBatchCandidate(
+    { db: client, redis: deps.redis },
+    {
+      id: order.id,
+      restaurant: { lat: order.restaurant_lat, lng: order.restaurant_lng },
+    },
+    carrying.rows.map((row) => row.rider_id),
+  );
 
-  const riderId = await pickRider(client, deps.redis, orderId, candidates);
+  if (riderId === null) {
+    const radiusKm = deps.radiusKm ?? DEFAULT_RADIUS_KM;
+    const rawCandidates = await deps.redis.geosearch(
+      RIDERS_GEO_KEY,
+      "FROMLONLAT",
+      order.restaurant_lng,
+      order.restaurant_lat,
+      "BYRADIUS",
+      radiusKm,
+      "km",
+      "ASC",
+      "COUNT",
+      GEO_CANDIDATE_COUNT,
+    );
+    const candidates = (rawCandidates as unknown[]).map((member) => String(member));
+
+    riderId = await pickRider(client, deps.redis, orderId, candidates);
+  }
   if (riderId === null) return { kind: "no_rider" };
 
   const offerId = randomUUID();
