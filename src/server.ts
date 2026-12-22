@@ -7,6 +7,7 @@ import {
   enqueueDispatch,
 } from "./modules/dispatch/queue.js";
 import { createDispatchWorker } from "./modules/dispatch/worker.js";
+import { createOfferTimeoutWorker } from "./modules/dispatch/timeoutService.js";
 import { startDispatchReconciler } from "./modules/dispatch/reconciler.js";
 import { setDispatchOnReady } from "./modules/orders/statusService.js";
 
@@ -37,6 +38,16 @@ const dispatchWorker = createDispatchWorker({
   onError: (error) => app.log.error({ err: error }, "dispatch worker error"),
 });
 
+// The timeout worker expires a pending offer when its 30 s timer fires and
+// hands the order back to dispatch when it is still READY and unassigned.
+const offerTimeoutWorker = createOfferTimeoutWorker({
+  db: app.db,
+  redis: app.redis,
+  dispatchQueue,
+  redisUrl: config.redisUrl,
+  onError: (error) => app.log.error({ err: error }, "offer timeout worker error"),
+});
+
 // The READY handler only enqueues. It never throws: the READY change is
 // already committed, so a failed enqueue is logged and retried by the next
 // READY re-post (the per-order job id dedupes).
@@ -57,9 +68,10 @@ const stopDispatchReconciler = startDispatchReconciler({
   onError: (error) => app.log.error({ err: error }, "dispatch reconciler failed"),
 });
 
-/** Stop the worker and the queues before the app's own connections close. */
+/** Stop the workers and the queues before the app's own connections close. */
 async function stopDispatch(): Promise<void> {
   stopDispatchReconciler();
+  await offerTimeoutWorker.close();
   await dispatchWorker.close();
   await dispatchQueue.close();
   await offerTimeoutQueue.close();

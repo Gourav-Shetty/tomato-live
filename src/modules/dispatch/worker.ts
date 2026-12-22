@@ -1,4 +1,4 @@
-import { Worker } from "bullmq";
+import { Worker, type ConnectionOptions } from "bullmq";
 import {
   dispatchOrder,
   type DispatchDeps,
@@ -13,6 +13,21 @@ import {
 
 /** The worker needs the dispatch deps plus the Redis URL for its own connection. */
 export type DispatchWorkerDeps = DispatchDeps & { redisUrl: string };
+
+/**
+ * Connection options for any BullMQ worker.
+ *
+ * A worker's connection blocks (BRPOPLPUSH-style commands), so it must be its
+ * own connection and never the application's normal Redis client; BullMQ's
+ * documented guidance is also `maxRetriesPerRequest: null`. Shared by the
+ * dispatch and offer-timeout workers so both behave the same.
+ */
+export function workerConnection(redisUrl: string): ConnectionOptions {
+  return {
+    ...redisConnectionFromUrl(redisUrl),
+    maxRetriesPerRequest: null,
+  };
+}
 
 /** The parts of a BullMQ job the processor reads; keeps it callable in tests. */
 export type DispatchJobLike = { name: string; data: DispatchJobData };
@@ -45,10 +60,7 @@ export function createDispatchWorker(deps: DispatchWorkerDeps): Worker<DispatchJ
     DISPATCH_QUEUE_NAME,
     (job) => processDispatchJob(deps, job),
     {
-      connection: {
-        ...redisConnectionFromUrl(deps.redisUrl),
-        maxRetriesPerRequest: null,
-      },
+      connection: workerConnection(deps.redisUrl),
     },
   );
   worker.on("error", (error) => deps.onError?.(error));
