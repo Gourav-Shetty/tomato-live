@@ -34,7 +34,9 @@ declare module "fastify" {
  * tests can exercise the app through `app.inject` without opening a socket.
  */
 export async function buildApp(config: Config, deps: AppDeps = {}): Promise<FastifyInstance> {
-  const app = Fastify({ logger: true });
+  // SSE streams never become idle, so on shutdown the server must close them
+  // itself instead of waiting forever for open connections to drain.
+  const app = Fastify({ logger: true, forceCloseConnections: true });
 
   const db = createPool(config.databaseUrl);
   app.decorate("db", db);

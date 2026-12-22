@@ -3,6 +3,7 @@ import type { Queue } from "bullmq";
 import type { Redis } from "ioredis";
 import type { Pool, PoolClient } from "pg";
 import { onlineKey, RIDERS_GEO_KEY } from "../riders/presence.js";
+import { publishEvent } from "../tracking/pubsub.js";
 import {
   DISPATCH_JOB_NAME,
   dispatchRetryJobId,
@@ -208,35 +209,6 @@ async function planDispatch(
   );
 
   return { kind: "offered", offerId, riderId, expiresAt: inserted.rows[0].expires_at };
-}
-
-/**
- * Publish one JSON event to several channels in a single Redis pipeline.
- *
- * Shared by dispatch and accept so both speak the same pub/sub mechanism the
- * SSE layer reads. Failures go to `onError` and are never thrown: the database
- * change is already committed, so a lost notification must not fail the
- * request.
- */
-export async function publishEvent(
-  redis: Redis,
-  channels: string[],
-  payload: Record<string, unknown>,
-  onError?: (error: unknown) => void,
-): Promise<void> {
-  const message = JSON.stringify(payload);
-  try {
-    const pipeline = redis.pipeline();
-    for (const channel of channels) pipeline.publish(channel, message);
-    const results = await pipeline.exec();
-    if (results) {
-      for (const [error] of results) {
-        if (error) throw error;
-      }
-    }
-  } catch (error) {
-    onError?.(error);
-  }
 }
 
 /** Publish `offer_created` to the order and rider channels the SSE layer reads. */

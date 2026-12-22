@@ -2,7 +2,7 @@ import type { Queue } from "bullmq";
 import type { Redis } from "ioredis";
 import type { Pool, PoolClient } from "pg";
 import { AppError } from "../../errors.js";
-import { publishEvent } from "../dispatch/dispatchService.js";
+import { publishEvent } from "../tracking/pubsub.js";
 import { offerTimeoutJobId, type OfferTimeoutJobData } from "../dispatch/queue.js";
 
 /**

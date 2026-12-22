@@ -1,5 +1,6 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { requireRole } from "../../auth/guards.js";
+import { authenticateStream, handleOrderTrack } from "../tracking/sse.js";
 import { createOrder, getOrder, type CreateOrderInput } from "./service.js";
 import { changeStatus } from "./statusService.js";
 import { ORDER_STATUSES, type OrderStatus } from "./stateMachine.js";
@@ -57,6 +58,28 @@ const changeStatusBodySchema = {
     status: { type: "string", enum: [...ORDER_STATUSES] },
   },
 } as const;
+
+const trackQuerySchema = {
+  type: "object",
+  properties: {
+    // EventSource cannot set headers, so the stream also accepts ?token=.
+    token: { type: "string" },
+  },
+} as const;
+
+/**
+ * Request-log serializer for the tracking stream: the JWT may travel in
+ * `?token=`, so the URL is logged with the value redacted.
+ */
+function trackRequestLogSerializer(request: FastifyRequest): Record<string, unknown> {
+  return {
+    method: request.method,
+    url: request.url.replace(/([?&]token=)[^&]*/gi, "$1[redacted]"),
+    host: request.host,
+    remoteAddress: request.ip,
+    remotePort: request.socket?.remotePort,
+  };
+}
 
 /**
  * Order routes, registered under `/api/orders`. Placing an order is the
@@ -117,5 +140,21 @@ export async function orderRoutes(app: FastifyInstance): Promise<void> {
         userId: request.user.sub,
         role: request.user.role,
       }),
+  );
+
+  app.get<{ Params: { id: string }; Querystring: { token?: string } }>(
+    "/:id/track",
+    {
+      // Same auth as GET /:id, but EventSource can only pass ?token=.
+      preHandler: [authenticateStream],
+      logSerializers: { req: trackRequestLogSerializer },
+      schema: {
+        tags: ["orders"],
+        summary: "Track an order over SSE",
+        params: orderParamsSchema,
+        querystring: trackQuerySchema,
+      },
+    },
+    async (request, reply) => handleOrderTrack(app, request, reply),
   );
 }
