@@ -4,7 +4,12 @@ import { requireRole } from "../../auth/guards.js";
 import { AppError } from "../../errors.js";
 import type { OfferTimeoutJobData } from "../dispatch/queue.js";
 import { acceptOffer } from "./acceptService.js";
-import { parseCoordinates, recordPing, type LocationBody } from "./locationService.js";
+import {
+  parseCoordinates,
+  publishLiveTracking,
+  recordPing,
+  type LocationBody,
+} from "./locationService.js";
 import { listPendingOffers } from "./offersService.js";
 
 /** Dependencies the rider routes need from the running app. */
@@ -91,7 +96,24 @@ export async function riderRoutes(
       // Deliberately no riders.last_seen_at write: the Redis presence TTL is the
       // source of truth for liveness and the hot path stays one pipeline round
       // trip (the brief makes the Postgres update optional).
-      await recordPing(app.redis, request.params.id, lat, lng, new Date());
+      const now = new Date();
+      await recordPing(app.redis, request.params.id, lat, lng, now);
+      // Live tracking is a fan-out on top of the ping: a failure here (bad
+      // query, Redis down) is logged and never turns a recorded ping into 500.
+      try {
+        await publishLiveTracking(
+          {
+            db: app.db,
+            redis: app.redis,
+            onError: (error) => request.log.warn({ err: error }, "tracking publish failed"),
+          },
+          request.params.id,
+          { lat, lng },
+          now,
+        );
+      } catch (error) {
+        request.log.warn({ err: error }, "live tracking update failed");
+      }
       return reply.code(200).send({ ok: true });
     },
   );

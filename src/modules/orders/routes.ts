@@ -136,10 +136,19 @@ export async function orderRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (request) =>
-      changeStatus({ db: app.db }, request.params.id, request.body.status, {
-        userId: request.user.sub,
-        role: request.user.role,
-      }),
+      changeStatus(
+        {
+          db: app.db,
+          redis: app.redis,
+          onError: (error) => request.log.error({ err: error }, "status event publish failed"),
+        },
+        request.params.id,
+        request.body.status,
+        {
+          userId: request.user.sub,
+          role: request.user.role,
+        },
+      ),
   );
 
   app.get<{ Params: { id: string }; Querystring: { token?: string } }>(

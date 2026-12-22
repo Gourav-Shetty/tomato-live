@@ -1,6 +1,8 @@
 import type { Pool, PoolClient } from "pg";
+import type { Redis } from "ioredis";
 import { AppError } from "../../errors.js";
 import type { Role } from "../../auth/guards.js";
+import { publishOrderEvent } from "../tracking/pubsub.js";
 import {
   serializeOrder,
   type OrderItemRow,
@@ -25,7 +27,16 @@ import {
 export type StatusActor = { userId: string; role: Role };
 
 /** What the service needs from the app. */
-export type StatusDeps = { db: Pool };
+export type StatusDeps = {
+  db: Pool;
+  /**
+   * Redis for the live `status` event after a committed change. Without it the
+   * change still applies; only the notification is skipped.
+   */
+  redis?: Redis;
+  /** Receives post-commit publish failures; they never fail the request. */
+  onError?: (error: unknown) => void;
+};
 
 /** Called after an order commits as READY; Task 12 points it at the queue. */
 export type DispatchOnReady = (orderId: string) => Promise<void>;
@@ -191,6 +202,22 @@ export async function changeStatus(
   actor: StatusActor,
 ): Promise<OrderJson> {
   const change = await applyStatusChange(deps, orderId, to, actor);
+
+  // The change is committed: announce it to the SSE gateway. A publish
+  // failure is logged by the caller and never fails the HTTP response. A
+  // no-op re-post changed nothing, so it emits nothing.
+  if (change.changed && deps.redis) {
+    await publishOrderEvent(
+      deps.redis,
+      orderId,
+      {
+        type: "status",
+        data: { order_id: orderId, status: change.order.status, at: new Date().toISOString() },
+      },
+      (error) => deps.onError?.(error),
+    );
+  }
+
   if (to === "READY") {
     // Also fired on a same-status READY re-post: the per-order job id makes a
     // duplicate enqueue a no-op, so re-posting is a free retry when an earlier

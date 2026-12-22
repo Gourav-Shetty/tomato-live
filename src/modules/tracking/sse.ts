@@ -5,6 +5,12 @@ import { closeRedis } from "../../redis/client.js";
 import { getOrder } from "../orders/service.js";
 import type { OrderJson } from "../orders/serializer.js";
 import { onlineKey, RIDERS_GEO_KEY, RIDERS_LAST_PING_KEY } from "../riders/presence.js";
+import {
+  AVG_SPEED_KMH,
+  HANDOFF_BUFFER_SEC,
+  haversineMeters,
+  PREP_BUFFER_SEC,
+} from "./eta.js";
 import { orderChannel, type TrackingEvent } from "./pubsub.js";
 
 /**
@@ -21,12 +27,8 @@ import { orderChannel, type TrackingEvent } from "./pubsub.js";
 /** Heartbeat cadence; keeps proxies from closing an idle stream. */
 export const SSE_PING_INTERVAL_MS = 15_000;
 
-/** ETA model from the design: average speed plus prep or handoff buffers. */
-export const AVG_SPEED_KMH = 18;
-export const PREP_BUFFER_SEC = 4 * 60;
-export const HANDOFF_BUFFER_SEC = 2 * 60;
-
-const EARTH_RADIUS_KM = 6371;
+/** ETA model constants live in `eta.ts`; re-exported so existing importers keep working. */
+export { AVG_SPEED_KMH, HANDOFF_BUFFER_SEC, PREP_BUFFER_SEC };
 
 /** Open tracking streams; reaches zero only after a stream's cleanup ran. */
 let activeStreams = 0;
@@ -83,14 +85,7 @@ export type Point = { lat: number; lng: number };
 
 /** Great-circle distance in kilometers between two points. */
 export function haversineKm(a: Point, b: Point): number {
-  const toRadians = (degrees: number): number => (degrees * Math.PI) / 180;
-  const dLat = toRadians(b.lat - a.lat);
-  const dLng = toRadians(b.lng - a.lng);
-  const lat1 = toRadians(a.lat);
-  const lat2 = toRadians(b.lat);
-  const h =
-    Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
-  return 2 * EARTH_RADIUS_KM * Math.asin(Math.min(1, Math.sqrt(h)));
+  return haversineMeters(a, b) / 1000;
 }
 
 /**
