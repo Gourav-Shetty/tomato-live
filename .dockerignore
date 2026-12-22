@@ -1,0 +1,16 @@
+# Keep the build context to what the image needs.
+node_modules
+dist
+coverage
+.git
+.gitignore
+.env
+.env.*
+.superpowers
+docs
+tests
+scripts
+*.md
+docker-compose.yml
+Dockerfile
+.dockerignore

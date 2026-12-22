@@ -65,6 +65,40 @@ describe("rate limiting", () => {
     }
   });
 
+  it("keys the global limit by authenticated user, not by address", async () => {
+    const app = await buildApp(tinyLimitConfig);
+    try {
+      // /api/auth/me only needs the user row; a stubbed pool keeps this a unit
+      // test and never touches Postgres.
+      (app.db as unknown as { query: () => Promise<{ rowCount: number; rows: unknown[] }> }).query =
+        async () => ({
+          rowCount: 1,
+          rows: [{ id: randomUUID(), email: "a@tomato.test", role: "customer", name: "A" }],
+        });
+
+      const tokenA = signToken(app, randomUUID(), "customer");
+      const tokenB = signToken(app, randomUUID(), "customer");
+      const me = (token: string) =>
+        app.inject({
+          method: "GET",
+          url: "/api/auth/me",
+          headers: { authorization: `Bearer ${token}` },
+        });
+
+      // One user's three requests share a bucket, so its fourth is limited...
+      for (let i = 0; i < 3; i += 1) {
+        expect((await me(tokenA)).statusCode).toBe(200);
+      }
+      expect((await me(tokenA)).statusCode).toBe(429);
+
+      // ...while a different user starts with a full bucket of their own.
+      expect((await me(tokenB)).statusCode).toBe(200);
+      expect((await me(tokenB)).statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
   it("gives rider location pings their own limit keyed by rider id", async () => {
     const app = await buildApp(tinyLimitConfig);
     try {
