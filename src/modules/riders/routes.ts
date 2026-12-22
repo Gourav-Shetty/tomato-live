@@ -82,6 +82,17 @@ export async function riderRoutes(
     "/:id/location",
     {
       preHandler: [app.authenticate, requireRole("rider", "admin")],
+      // Pings are high frequency: allow 10 per second per rider, not the
+      // global per-IP budget. `:id` is the rider id. The hook runs after
+      // auth and validation so only real pings consume the rider's budget.
+      config: {
+        rateLimit: {
+          max: 10,
+          timeWindow: 1000,
+          hook: "preHandler",
+          keyGenerator: (request) => (request.params as { id: string }).id,
+        },
+      },
       schema: {
         tags: ["riders"],
         summary: "Record a rider location ping",

@@ -31,6 +31,12 @@ type RegisterBody = { email: string; password: string; name: string };
 type LoginBody = { email: string; password: string };
 
 /**
+ * Modest per-IP limit on the credential endpoints, far above ordinary use
+ * (the global budget stays for everything else): this only slows guessing.
+ */
+const AUTH_RATE_LIMIT = { rateLimit: { max: 30, timeWindow: 60_000 } };
+
+/**
  * Auth routes, registered under `/api/auth`:
  * customer self-registration, login and the current user.
  */
@@ -38,6 +44,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   app.post<{ Body: RegisterBody }>(
     "/register",
     {
+      config: AUTH_RATE_LIMIT,
       schema: {
         tags: ["auth"],
         summary: "Customer self-registration",
@@ -54,6 +61,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   app.post<{ Body: LoginBody }>(
     "/login",
     {
+      config: AUTH_RATE_LIMIT,
       schema: {
         tags: ["auth"],
         summary: "Log in with email and password",

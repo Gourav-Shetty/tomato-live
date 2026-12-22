@@ -1,5 +1,6 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import jwt from "@fastify/jwt";
+import rateLimit from "@fastify/rate-limit";
 import type { Queue } from "bullmq";
 import type { Pool } from "pg";
 import type { Redis } from "ioredis";
@@ -15,7 +16,7 @@ import { orderRoutes } from "./modules/orders/routes.js";
 import { paymentRoutes } from "./modules/payments/routes.js";
 import { riderRoutes } from "./modules/riders/routes.js";
 import { supportRoutes } from "./modules/support/routes.js";
-import { errorHandler, notFoundHandler, registerOpenApi } from "./errors.js";
+import { AppError, errorHandler, notFoundHandler, registerOpenApi } from "./errors.js";
 
 /** External resources the app routes may need, supplied by the server or tests. */
 export type AppDeps = {
@@ -55,6 +56,20 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
   });
 
   await app.register(jwt, { secret: config.jwtSecret, sign: { expiresIn: "7d" } });
+
+  // Generous by default (RATE_LIMIT_GLOBAL_MAX per RATE_LIMIT_WINDOW_MS per IP,
+  // per route) so normal traffic is never throttled; the 429 still uses the
+  // contract error envelope. Routes can override or opt out via their config.
+  await app.register(rateLimit, {
+    global: true,
+    max: config.rateLimitGlobalMax,
+    timeWindow: config.rateLimitWindowMs,
+    errorResponseBuilder: (_request, context) =>
+      new AppError("RATE_LIMITED", context.statusCode, `Rate limit exceeded, retry in ${context.after}`, {
+        limit: context.max,
+        retry_after: context.after,
+      }),
+  });
 
   await registerOpenApi(app);
   app.setErrorHandler(errorHandler);

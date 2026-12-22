@@ -24,6 +24,9 @@ export async function paymentRoutes(app: FastifyInstance, opts: PaymentRoutesOpt
   app.post<{ Body: Buffer }>(
     "/webhook",
     {
+      // Provider events are signed and idempotent, and dropping one is worse
+      // than any abuse it could carry: never rate limit this route.
+      config: { rateLimit: false },
       schema: {
         tags: ["payments"],
         summary: "Receive a signed payment-provider webhook",
