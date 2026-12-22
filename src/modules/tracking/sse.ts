@@ -1,4 +1,3 @@
-import type { ServerResponse } from "node:http";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { Redis } from "ioredis";
 import { authenticate } from "../../auth/guards.js";
@@ -208,22 +207,177 @@ const SSE_HEADERS = {
 } as const;
 
 /**
+ * Minimal writable surface the SSE writer needs. `ServerResponse` satisfies
+ * it; tests use a fake that can stall on purpose.
+ */
+export type FrameSink = {
+  write(chunk: string): boolean;
+  once(event: "drain" | "close", listener: () => void): unknown;
+  off(event: "drain" | "close", listener: () => void): unknown;
+  readonly writableEnded?: boolean;
+  readonly destroyed?: boolean;
+};
+
+/**
  * Write one frame, waiting for `drain` when the socket buffer is full so a
  * slow client is not buffered without bound. Resolves on close too, so a
  * disconnected client never leaves the wait pending.
  */
-function writeFrame(raw: ServerResponse, frame: string): Promise<void> {
-  if (raw.writableEnded || raw.destroyed) return Promise.resolve();
-  if (raw.write(frame)) return Promise.resolve();
+function writeFrame(sink: FrameSink, frame: string): Promise<void> {
+  if (sink.writableEnded || sink.destroyed) return Promise.resolve();
+  if (sink.write(frame)) return Promise.resolve();
   return new Promise((resolve) => {
     const done = (): void => {
-      raw.off("drain", done);
-      raw.off("close", done);
+      sink.off("drain", done);
+      sink.off("close", done);
       resolve();
     };
-    raw.once("drain", done);
-    raw.once("close", done);
+    sink.once("drain", done);
+    sink.once("close", done);
   });
+}
+
+/** Frame types where only the latest one matters to the client. */
+const COALESCIBLE_FRAME_TYPES = new Set(["status", "eta", "rider_location"]);
+
+/** Frame types that may never be dropped. */
+const CRITICAL_FRAME_TYPES = new Set(["snapshot"]);
+
+/** Hard cap on frames waiting for one stream. */
+export const FRAME_QUEUE_CAPACITY = 16;
+
+/** One SSE frame waiting to be written. */
+export type QueuedFrame = { type: string; frame: string };
+
+/** Bounded per-stream frame buffer. */
+export type FrameQueue = {
+  push(type: string, frame: string): void;
+  shift(): QueuedFrame | undefined;
+  size(): number;
+  clear(): void;
+};
+
+/**
+ * A bounded queue for one stream's pending frames.
+ *
+ * A client that stops reading must not grow memory without limit, so the
+ * queue keeps at most `capacity` frames: the `snapshot` is never dropped, only
+ * the latest frame of each coalescible type (`status`, `eta`,
+ * `rider_location`) and of `ping` is kept, and under pressure pings go first
+ * followed by the oldest non-critical frame.
+ */
+export function createFrameQueue(capacity: number = FRAME_QUEUE_CAPACITY): FrameQueue {
+  const frames: QueuedFrame[] = [];
+  const cap = Math.max(1, capacity);
+
+  const removeOldest = (predicate: (queued: QueuedFrame) => boolean): void => {
+    const index = frames.findIndex(predicate);
+    if (index >= 0) frames.splice(index, 1);
+  };
+
+  return {
+    push(type, frame) {
+      if (type === "snapshot") {
+        // The snapshot opens the stream even when events were queued first.
+        frames.unshift({ type, frame });
+      } else {
+        if (COALESCIBLE_FRAME_TYPES.has(type) || type === "ping") {
+          removeOldest((queued) => queued.type === type);
+        }
+        frames.push({ type, frame });
+      }
+      while (frames.length > cap) {
+        // Keep-alives go first - they are the only frame a client never
+        // needs - then the oldest non-critical frame.
+        let index = frames.findIndex((queued) => queued.type === "ping");
+        if (index < 0) {
+          index = frames.findIndex((queued) => !CRITICAL_FRAME_TYPES.has(queued.type));
+        }
+        if (index < 0) break;
+        frames.splice(index, 1);
+      }
+    },
+    shift: () => frames.shift(),
+    size: () => frames.length,
+    clear() {
+      frames.length = 0;
+    },
+  };
+}
+
+/** Drains a bounded frame queue into a sink, honoring backpressure. */
+export type SseWriter = {
+  /** Queue a frame; it is written as soon as the sink can take it. */
+  send(type: string, frame: string): void;
+  /** Begin writing; frames sent earlier stay queued until then. */
+  start(): void;
+  /** Frames currently waiting (never more than the queue capacity). */
+  pending(): number;
+  /** Resolves once the queue is empty and no write is in flight. */
+  idle(): Promise<void>;
+  /** Stop accepting frames and discard what is queued. */
+  close(): void;
+};
+
+/**
+ * Create the per-stream writer: one write in flight at a time, everything
+ * else in the bounded queue. This is what keeps a stalled client from turning
+ * the promise chain into an unbounded buffer.
+ */
+export function createSseWriter(
+  sink: FrameSink,
+  capacity: number = FRAME_QUEUE_CAPACITY,
+): SseWriter {
+  const queue = createFrameQueue(capacity);
+  let started = false;
+  let writing = false;
+  let closed = false;
+  let idleWaiters: Array<() => void> = [];
+
+  const settleIdle = (): void => {
+    if (writing || queue.size() > 0) return;
+    const waiters = idleWaiters;
+    idleWaiters = [];
+    for (const resolve of waiters) resolve();
+  };
+
+  const flush = async (): Promise<void> => {
+    if (!started || writing || closed) return;
+    writing = true;
+    try {
+      for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+        await writeFrame(sink, next.frame);
+        if (closed) return;
+      }
+    } finally {
+      writing = false;
+      settleIdle();
+    }
+  };
+
+  return {
+    send(type, frame) {
+      if (closed) return;
+      queue.push(type, frame);
+      void flush();
+    },
+    start() {
+      started = true;
+      void flush();
+    },
+    pending: () => queue.size(),
+    idle: () =>
+      writing || queue.size() > 0
+        ? new Promise<void>((resolve) => idleWaiters.push(resolve))
+        : Promise.resolve(),
+    close() {
+      closed = true;
+      queue.clear();
+      const waiters = idleWaiters;
+      idleWaiters = [];
+      for (const resolve of waiters) resolve();
+    },
+  };
 }
 
 /**
@@ -249,21 +403,10 @@ export async function handleOrderTrack(
     request.log.warn({ err: error }, "tracking subscriber error");
   });
 
-  // Frames that arrive before the snapshot is written are buffered and
-  // flushed right after it, so subscribing first loses no event.
-  let ready = false;
-  let closed = false;
-  const buffered: string[] = [];
-  let pending: Promise<void> = Promise.resolve();
-
-  const send = (frame: string): void => {
-    if (closed) return;
-    if (!ready) {
-      buffered.push(frame);
-      return;
-    }
-    pending = pending.then(() => writeFrame(reply.raw, frame)).catch(() => undefined);
-  };
+  // One write in flight at a time; anything arriving meanwhile waits in the
+  // bounded queue, so a client that stops reading cannot grow memory without
+  // limit. The writer does not touch the socket until `start()`.
+  const writer = createSseWriter(reply.raw);
 
   subscriber.on("message", (_channel: string, message: string) => {
     let parsed: unknown;
@@ -273,11 +416,12 @@ export async function handleOrderTrack(
       return;
     }
     const event = toTrackingEvent(parsed);
-    if (event !== null) send(formatSse(event));
+    if (event !== null) writer.send(event.type, formatSse(event));
   });
   try {
     await subscriber.subscribe(orderChannel(order.id));
   } catch (error) {
+    writer.close();
     await closeRedis(subscriber);
     throw error;
   }
@@ -286,6 +430,7 @@ export async function handleOrderTrack(
   try {
     snapshot = formatSse({ type: "snapshot", data: await buildSnapshot(app, order) });
   } catch (error) {
+    writer.close();
     await closeRedis(subscriber);
     throw error;
   }
@@ -294,13 +439,16 @@ export async function handleOrderTrack(
   const raw = reply.raw;
   activeStreams += 1;
 
-  const ping = setInterval(() => send(formatSse({ type: "ping", data: {} })), SSE_PING_INTERVAL_MS);
+  const ping = setInterval(
+    () => writer.send("ping", formatSse({ type: "ping", data: {} })),
+    SSE_PING_INTERVAL_MS,
+  );
 
   let cleanupPromise: Promise<void> | null = null;
   const cleanup = (): Promise<void> => {
     cleanupPromise ??= (async () => {
-      closed = true;
       clearInterval(ping);
+      writer.close();
       if (!raw.writableEnded) raw.end();
       try {
         await subscriber.unsubscribe();
@@ -326,9 +474,10 @@ export async function handleOrderTrack(
   raw.flushHeaders();
   raw.setTimeout(0);
 
-  ready = true;
-  send(snapshot);
-  for (const frame of buffered.splice(0)) send(frame);
+  // The snapshot is queued at the front, ahead of any event that arrived
+  // while it was being built, then the writer starts draining.
+  writer.send("snapshot", snapshot);
+  writer.start();
 
   // request.raw covers a disconnecting client on every Node version; the
   // response events cover sockets destroyed by the server or a proxy.

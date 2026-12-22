@@ -13,7 +13,15 @@ import {
   testDatabaseUrl,
   testRedisUrl,
 } from "../helpers/stores.js";
-import { activeTrackingStreams, formatSse, toTrackingEvent } from "../../src/modules/tracking/sse.js";
+import {
+  activeTrackingStreams,
+  createFrameQueue,
+  createSseWriter,
+  formatSse,
+  FRAME_QUEUE_CAPACITY,
+  toTrackingEvent,
+  type FrameSink,
+} from "../../src/modules/tracking/sse.js";
 import { publishOrderEvent } from "../../src/modules/tracking/pubsub.js";
 
 /**
@@ -163,6 +171,87 @@ describe("formatSse", () => {
     expect(toTrackingEvent({ not_an_event: true })).toBeNull();
   });
 });
+
+describe("bounded frame queue", () => {
+  it("keeps one latest frame per coalescible type and never drops the snapshot", () => {
+    const queue = createFrameQueue(4);
+    queue.push("snapshot", "snap");
+    for (let i = 0; i < 10; i++) {
+      queue.push("status", `status-${i}`);
+      queue.push("eta", `eta-${i}`);
+      queue.push("rider_location", `location-${i}`);
+      queue.push("ping", `ping-${i}`);
+    }
+
+    expect(queue.size()).toBeLessThanOrEqual(4);
+    // The snapshot stays first even though it was pushed before the flood.
+    expect(queue.shift()?.frame).toBe("snap");
+
+    const remaining: Array<{ type: string; frame: string }> = [];
+    for (let next = queue.shift(); next !== undefined; next = queue.shift()) remaining.push(next);
+    expect(remaining.filter((frame) => frame.type === "status")).toHaveLength(1);
+    expect(remaining.find((frame) => frame.type === "status")?.frame).toBe("status-9");
+  });
+
+  it("bounds pending frames for a stalled client and delivers the latest status after the stall", async () => {
+    const { sink, written, release } = createStalledSink();
+    const writer = createSseWriter(sink);
+
+    writer.send("snapshot", formatSse({ type: "snapshot", data: { order_id: "o1" } }));
+    writer.start();
+    for (let i = 0; i < 100; i++) {
+      writer.send("status", formatSse({ type: "status", data: { seq: i } }));
+      // Non-coalescible filler: without the cap these would all be retained.
+      writer.send("offer_created", formatSse({ type: "offer_created", data: { seq: i } }));
+      writer.send("ping", formatSse({ type: "ping", data: {} }));
+    }
+
+    // The first write is stuck on drain: everything else waits in the queue.
+    expect(writer.pending()).toBeLessThanOrEqual(FRAME_QUEUE_CAPACITY);
+
+    release();
+    await writer.idle();
+
+    expect(written[0]).toContain("event: snapshot");
+    const statuses = written.filter((frame) => frame.startsWith("event: status"));
+    expect(statuses.at(-1)).toContain('"seq":99');
+    expect(writer.pending()).toBe(0);
+    writer.close();
+  });
+});
+
+/** A sink whose first write stalls until `release()`, like a client that stopped reading. */
+function createStalledSink(): { sink: FrameSink; written: string[]; release: () => void } {
+  const written: string[] = [];
+  let stalled = true;
+  let drain: (() => void) | null = null;
+
+  const sink: FrameSink = {
+    writableEnded: false,
+    destroyed: false,
+    write(chunk: string): boolean {
+      written.push(chunk);
+      return !stalled;
+    },
+    once(event, listener) {
+      if (event === "drain") drain = listener;
+    },
+    off(event, listener) {
+      if (event === "drain" && drain === listener) drain = null;
+    },
+  };
+
+  return {
+    sink,
+    written,
+    release() {
+      stalled = false;
+      const listener = drain;
+      drain = null;
+      listener?.();
+    },
+  };
+}
 
 describe("GET /api/orders/:id/track", () => {
   it("streams a snapshot and then published events", async () => {
