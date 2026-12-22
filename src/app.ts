@@ -14,6 +14,7 @@ import { evalRoutes } from "./modules/eval/routes.js";
 import { orderRoutes } from "./modules/orders/routes.js";
 import { paymentRoutes } from "./modules/payments/routes.js";
 import { riderRoutes } from "./modules/riders/routes.js";
+import { supportRoutes } from "./modules/support/routes.js";
 import { errorHandler, notFoundHandler, registerOpenApi } from "./errors.js";
 
 /** External resources the app routes may need, supplied by the server or tests. */
@@ -72,6 +73,7 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
     prefix: "/api/payments",
     webhookSecret: config.webhookSecret,
   });
+  await app.register(supportRoutes, { prefix: "/api/support" });
   await app.register(adminRoutes, { prefix: "/api/ops" });
   if (config.evalMode) {
     await app.register(evalRoutes, { prefix: "/api/eval" });
