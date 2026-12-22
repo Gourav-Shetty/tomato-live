@@ -63,7 +63,7 @@ startup.
 | `DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/tomato` | Postgres (source of truth for orders, offers, deliveries, payments). |
 | `TEST_DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/tomato_test` | Base URL for test databases (tests only; each suite gets its own database). |
 | `REDIS_URL` | `redis://localhost:6379` | Redis (GEO index, presence, BullMQ, offer timeouts, SSE pub/sub). |
-| `JWT_SECRET` | `dev-secret` | HS256 signing secret. **Set a real one in production.** |
+| `JWT_SECRET` | `dev-secret` | HS256 signing secret. **Set a real one in production:** with `NODE_ENV=production` the server refuses to start while the default is still in use. |
 | `WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | Payment webhook HMAC secret. The test secret is the brief's. |
 | `EVAL_MODE` | `false` | Enables `POST /api/eval/actors`. Set `true` on graded deployments. |
 | `OFFER_TIMEOUT_MS` | `30000` | How long a rider has to accept an offer. |
@@ -82,8 +82,10 @@ Three layers, all returning the contract error envelope with
   authentication, so a fleet of riders behind one NAT - or the 100-rider
   simulator from one machine - does not share one bucket. Raise the two
   variables for heavier load; the defaults leave normal traffic untouched.
-- **Rider location:** 10 per second per **rider id** (`POST
-  /api/riders/:id/location`), independent of the global budget.
+- **Rider location:** 10 per second per **authenticated rider** (the JWT
+  subject, `POST /api/riders/:id/location`), independent of the global budget.
+  Keying by the caller - not the `:id` in the path - means one rider cannot
+  exhaust another rider's bucket.
 - **Auth credentials:** 30 per minute per IP on `/api/auth/login` and
   `/api/auth/register`.
 
@@ -103,7 +105,9 @@ and idempotent, and dropping one is worse than any abuse it could carry.
 
 For scripted grading there is also `POST /api/eval/actors` (only with
 `EVAL_MODE=true`), which returns ready-made riders, restaurants and customers
-with tokens.
+with tokens. Riders are created with a profile row but no Redis GEO entry or
+presence key, so a grader must `POST /api/riders/:id/location` for each rider
+(as the simulator does) before dispatch can offer that rider an order.
 
 ## API summary
 
@@ -223,12 +227,15 @@ docker build -t tomato-live .
 docker run --rm --network tomato-live_default -p 3000:3000 `
   -e DATABASE_URL=postgres://postgres:postgres@postgres:5432/tomato `
   -e REDIS_URL=redis://redis:6379 `
+  -e JWT_SECRET=local-docker-secret `
   -e EVAL_MODE=true tomato-live
 ```
 
 Or, for just the liveness check the brief describes,
-`docker run --env-file .env -p 3000:3000 tomato-live` (the app answers
-`/healthz` even while Postgres/Redis are unreachable).
+`docker run --env-file .env -e JWT_SECRET=local-docker-secret -p 3000:3000 tomato-live`
+(the app answers `/healthz` even while Postgres/Redis are unreachable). The
+image runs with `NODE_ENV=production`, so it refuses to start with the
+`dev-secret` default: pass a real `JWT_SECRET`.
 
 The image is a multi-stage `node:24-alpine` build: compile with dev
 dependencies, then a runtime image with production dependencies only and

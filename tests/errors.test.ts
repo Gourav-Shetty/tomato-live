@@ -64,6 +64,14 @@ describe("errors and openapi", () => {
     expect(res.json().error.code).toBe("NOT_FOUND");
   });
 
+  it("redacts a token in the not-found message", async () => {
+    const res = await app.inject({ method: "GET", url: "/nope?token=super-secret" });
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error.code).toBe("NOT_FOUND");
+    expect(res.body).not.toContain("super-secret");
+    expect(res.json().error.message).toContain("token=[redacted]");
+  });
+
   it("serves openapi", async () => {
     const res = await app.inject({ method: "GET", url: "/docs/json" });
     expect(res.statusCode).toBe(200);

@@ -110,7 +110,7 @@ describe("auth", () => {
       url: "/api/auth/register",
       payload: { email, password: "Secret123!", name: "A" },
     });
-    expect(register.statusCode).toBe(201);
+    expect(register.statusCode).toBe(200);
     expect(register.json().user).toEqual({ id: expect.any(String), role: "customer", email });
 
     const login = await app.inject({
@@ -160,7 +160,7 @@ describe("auth", () => {
       url: "/api/auth/register",
       payload: { email, password: "Secret123!", name: "A", role: "admin" },
     });
-    expect(register.statusCode).toBe(201);
+    expect(register.statusCode).toBe(200);
     expect(register.json().user.role).toBe("customer");
 
     const login = await app.inject({
@@ -180,7 +180,7 @@ describe("auth", () => {
     const email = uniqueEmail();
     const payload = { email, password: "Secret123!", name: "A" };
     const first = await app.inject({ method: "POST", url: "/api/auth/register", payload });
-    expect(first.statusCode).toBe(201);
+    expect(first.statusCode).toBe(200);
     const second = await app.inject({ method: "POST", url: "/api/auth/register", payload });
     expect(second.statusCode).toBe(409);
     expect(second.json().error.code).toBe("CONFLICT");

@@ -99,7 +99,7 @@ describe("rate limiting", () => {
     }
   });
 
-  it("gives rider location pings their own limit keyed by rider id", async () => {
+  it("keys rider location pings by the authenticated user, not the path id", async () => {
     const app = await buildApp(tinyLimitConfig);
     try {
       // The route limit runs at preHandler, before the handler's rider lookup,
@@ -107,9 +107,10 @@ describe("rate limiting", () => {
       (app.db as unknown as { query: () => Promise<{ rowCount: number; rows: unknown[] }> }).query =
         async () => ({ rowCount: 0, rows: [] });
 
-      const riderId = randomUUID();
-      const token = signToken(app, randomUUID(), "admin");
-      const ping = (id: string) =>
+      const victimRiderId = randomUUID();
+      const victimToken = signToken(app, randomUUID(), "rider");
+      const attackerToken = signToken(app, randomUUID(), "rider");
+      const ping = (id: string, token: string) =>
         app.inject({
           method: "POST",
           url: `/api/riders/${id}/location`,
@@ -117,19 +118,18 @@ describe("rate limiting", () => {
           payload: { lat: 12.97, lng: 77.59 },
         });
 
-      // 10 per second, not the global 3: ten pings reach the route.
+      // The attacker spends their whole 10/s budget against the victim's id...
       for (let i = 0; i < 10; i += 1) {
-        const res = await ping(riderId);
+        const res = await ping(victimRiderId, attackerToken);
         expect(res.statusCode).toBe(404);
       }
-
-      const limited = await ping(riderId);
+      const limited = await ping(victimRiderId, attackerToken);
       expect(limited.statusCode).toBe(429);
       expect(limited.json().error.code).toBe("RATE_LIMITED");
 
-      // A different rider has a different key, so it is not limited.
-      const otherRider = await ping(randomUUID());
-      expect(otherRider.statusCode).toBe(404);
+      // ...but the victim's own bucket is untouched, so they are not limited.
+      const victim = await ping(victimRiderId, victimToken);
+      expect(victim.statusCode).toBe(404);
     } finally {
       await app.close();
     }

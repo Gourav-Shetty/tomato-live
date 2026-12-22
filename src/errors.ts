@@ -76,7 +76,10 @@ export function errorHandler(error: FastifyError, request: FastifyRequest, reply
  * Handler for unmatched routes.
  */
 export function notFoundHandler(request: FastifyRequest, reply: FastifyReply): void {
-  void reply.code(404).send(errorPayload("NOT_FOUND", `Route ${request.method}:${request.url} not found`));
+  // A mistyped track URL can carry ?token=: never echo the JWT back (the
+  // response is also logged), so redact it the way the track serializer does.
+  const url = request.url.replace(/([?&]token=)[^&]*/gi, "$1[redacted]");
+  void reply.code(404).send(errorPayload("NOT_FOUND", `Route ${request.method}:${url} not found`));
 }
 
 /**

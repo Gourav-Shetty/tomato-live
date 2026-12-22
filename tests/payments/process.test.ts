@@ -61,7 +61,7 @@ async function createOrder(totalCents = ORDER_TOTAL_CENTS): Promise<string> {
 function webhookBody(
   orderId: string,
   eventId = "evt_1",
-  amount = ORDER_TOTAL_CENTS,
+  amount: number | string = ORDER_TOTAL_CENTS,
   type = "payment.succeeded",
 ): Buffer {
   return Buffer.from(JSON.stringify({ id: eventId, type, data: { order_id: orderId, amount } }));
@@ -244,6 +244,27 @@ describe("POST /api/payments/webhook processing", () => {
     // The event row rolls back with the failed transaction, so a corrected
     // retry with the same provider event id can still succeed.
     expect(await countWebhookEvents("evt_bad_amount")).toBe(0);
+  });
+
+  it("accepts a numeric string amount", async () => {
+    const order = await createOrder();
+    const res = await postSigned(
+      webhookBody(order, "evt_amount_string", String(ORDER_TOTAL_CENTS)),
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect((await getOrderRow(order)).payment_status).toBe("paid");
+    expect(await countPayments(order)).toBe(1);
+  });
+
+  it("rejects a non-numeric amount", async () => {
+    const order = await createOrder();
+    const res = await postSigned(webhookBody(order, "evt_amount_bad", "not-a-number"));
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe("VALIDATION_ERROR");
+    expect((await getOrderRow(order)).payment_status).toBe("pending");
+    expect(await countPayments(order)).toBe(0);
   });
 
   it("accepts the rupee form of the order total", async () => {

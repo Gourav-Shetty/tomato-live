@@ -22,8 +22,8 @@ const deliverySchema = {
   type: "object",
   required: ["lat", "lng"],
   properties: {
-    lat: { type: "number" },
-    lng: { type: "number" },
+    lat: { type: "number", minimum: -90, maximum: 90 },
+    lng: { type: "number", minimum: -180, maximum: 180 },
   },
 } as const;
 
@@ -32,10 +32,14 @@ const createOrderBodySchema = {
   properties: {
     restaurant_id: { type: "string", pattern: UUID_PATTERN },
     restaurantId: { type: "string", pattern: UUID_PATTERN },
-    items: { type: "array", items: itemSchema },
+    // R9: an item may be an object or just its name as a string.
+    items: {
+      type: "array",
+      items: { anyOf: [itemSchema, { type: "string", minLength: 1 }] },
+    },
     delivery: deliverySchema,
-    delivery_lat: { type: "number" },
-    delivery_lng: { type: "number" },
+    delivery_lat: { type: "number", minimum: -90, maximum: 90 },
+    delivery_lng: { type: "number", minimum: -180, maximum: 180 },
     total: { type: "number", minimum: 0 },
     total_cents: { type: "integer", minimum: 0 },
   },

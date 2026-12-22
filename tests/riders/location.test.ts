@@ -113,6 +113,8 @@ beforeAll(async () => {
       DATABASE_URL: TEST_DATABASE_URL,
       REDIS_URL: TEST_REDIS_URL,
       JWT_SECRET: "location-test-secret",
+      // Longer than the 60 s default so the route test can observe the knob.
+      PRESENCE_TTL_SEC: "120",
     }),
   );
 
@@ -184,6 +186,16 @@ describe("POST /api/riders/:id/location", () => {
     expect(Number(pos[0][0])).toBeCloseTo(77.59, 5);
     expect(Number(pos[0][1])).toBeCloseTo(12.97, 5);
     expect(await isOnline(app.redis, riderId)).toBe(true);
+  });
+
+  it("uses the configured presence TTL for pings", async () => {
+    const res = await postLocation(riderId, { lat: 12.97, lng: 77.59 }, riderToken);
+    expect(res.statusCode).toBe(200);
+
+    // The app was built with PRESENCE_TTL_SEC=120; the 60 s default would fail.
+    const ttl = await app.redis.ttl(`riders:online:${riderId}`);
+    expect(ttl).toBeGreaterThan(60);
+    expect(ttl).toBeLessThanOrEqual(120);
   });
 
   it("accepts the latitude/longitude spelling", async () => {

@@ -49,7 +49,8 @@ export function parseCoordinates(body: LocationBody): { lat: number; lng: number
 
 /**
  * Record one rider ping in a single pipeline: its GEO position, a presence key
- * with a 60 s TTL, and its last-ping score. One round trip on the hot path.
+ * with the presence TTL, and its last-ping score. One round trip on the hot
+ * path. `ttlSec` comes from `PRESENCE_TTL_SEC`; 60 s is the default.
  */
 export async function recordPing(
   redis: Redis,
@@ -57,6 +58,7 @@ export async function recordPing(
   lat: number,
   lng: number,
   now: Date,
+  ttlSec: number = PRESENCE_TTL_SEC,
 ): Promise<void> {
   const at = now.getTime();
   // Redis GEO only indexes latitudes within the Web-Mercator limit; a ping at
@@ -66,7 +68,7 @@ export async function recordPing(
     .pipeline()
     // GEOADD takes longitude before latitude.
     .geoadd(RIDERS_GEO_KEY, lng, geoLat, riderId)
-    .set(onlineKey(riderId), String(at), "EX", PRESENCE_TTL_SEC)
+    .set(onlineKey(riderId), String(at), "EX", ttlSec)
     .zadd(RIDERS_LAST_PING_KEY, at, riderId);
   // The ping is also the surge supply signal for the rider's grid cell.
   queueRiderSupply(pipeline, { lat, lng }, riderId, now);

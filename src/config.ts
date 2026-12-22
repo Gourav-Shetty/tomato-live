@@ -67,6 +67,13 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     throw new Error(`Invalid configuration: ${details}`);
   }
   const value = parsed.data;
+  // The default secret is public in the repo; in production it would let
+  // anyone forge tokens. Fail at startup instead of running insecurely.
+  if (env.NODE_ENV === "production" && value.JWT_SECRET === "dev-secret") {
+    throw new Error(
+      "Invalid configuration: JWT_SECRET must be a real secret in production (the dev-secret default is refused)",
+    );
+  }
   return {
     port: value.PORT,
     databaseUrl: value.DATABASE_URL,

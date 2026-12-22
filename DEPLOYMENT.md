@@ -55,12 +55,16 @@ the other services, which are easiest to type in the dashboard:
 |---|---|
 | `DATABASE_URL` | `${{Postgres.DATABASE_URL}}` |
 | `REDIS_URL` | `${{Redis.REDIS_URL}}` |
-| `JWT_SECRET` | a long random string (32+ chars), never committed |
+| `JWT_SECRET` | a long random string (32+ chars), never committed. Required: the image runs with `NODE_ENV=production`, where the server refuses to start with the `dev-secret` default. |
 | `WEBHOOK_SECRET` | `whsec_aiopen_r2_test` (the brief's test secret) |
 | `EVAL_MODE` | `true` (enables `POST /api/eval/actors` for grading) |
 | `PUBLIC_BASE_URL` | `https://<app>.up.railway.app` once the domain exists (reserved for clients; the server does not read it today) |
 | `OFFER_TIMEOUT_MS` | optional, default `30000` |
 | `RATE_LIMIT_GLOBAL_MAX` / `RATE_LIMIT_WINDOW_MS` | optional, defaults `1000` / `60000`; the limiter is keyed per authenticated user, so the simulator and the grader fit |
+
+Eval riders returned by `POST /api/eval/actors` have a profile but no position
+or presence yet: `POST /api/riders/:id/location` for each rider (the simulator
+and smoke script do this) before dispatch can offer them an order.
 
 ### 5. Deploy
 

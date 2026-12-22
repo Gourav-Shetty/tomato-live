@@ -299,4 +299,38 @@ describe("POST /api/orders", () => {
     expect(noRestaurant.statusCode).toBe(400);
     expect(noRestaurant.json().error.code).toBe("VALIDATION_ERROR");
   });
+
+  it("accepts string items as name-only lines (R9)", async () => {
+    const res = await postOrder({ items: ["Dosa"], restaurant_id: restaurantId }, "key-string-item");
+    expect(res.statusCode).toBe(200);
+    const order = res.json();
+    // A string item is {name, qty 1, price 0}, so the computed total is zero.
+    expect(order.items).toEqual([{ name: "Dosa", qty: 1, unit_price: 0 }]);
+    expect(order.total_cents).toBe(0);
+
+    const empty = await postOrder({ items: [""], restaurant_id: restaurantId });
+    expect(empty.statusCode).toBe(400);
+    expect(empty.json().error.code).toBe("VALIDATION_ERROR");
+  });
+
+  it("rejects out-of-range delivery coordinates", async () => {
+    const base = { restaurant_id: restaurantId, items: [{ name: "Dosa", qty: 1 }] };
+
+    const latHigh = await postOrder({ ...base, delivery: { lat: 90.1, lng: 77.59 } });
+    expect(latHigh.statusCode).toBe(400);
+    expect(latHigh.json().error.code).toBe("VALIDATION_ERROR");
+
+    const latLow = await postOrder({ ...base, delivery: { lat: -90.1, lng: 77.59 } });
+    expect(latLow.statusCode).toBe(400);
+
+    const lngHigh = await postOrder({ ...base, delivery: { lat: 12.97, lng: 180.1 } });
+    expect(lngHigh.statusCode).toBe(400);
+
+    const lngLow = await postOrder({ ...base, delivery_lat: 12.97, delivery_lng: -180.1 });
+    expect(lngLow.statusCode).toBe(400);
+
+    // The boundaries themselves are valid coordinates.
+    const edge = await postOrder({ ...base, delivery: { lat: 90, lng: -180 } });
+    expect(edge.statusCode).toBe(200);
+  });
 });

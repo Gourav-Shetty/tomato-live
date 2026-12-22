@@ -16,6 +16,8 @@ import { listPendingOffers } from "./offersService.js";
 export type RiderRoutesOptions = {
   /** Queue holding offer-timeout jobs; accept removes the accepted offer's job. */
   offerTimeoutQueue?: Queue<OfferTimeoutJobData>;
+  /** Presence window for location pings; defaults to 60 s inside recordPing. */
+  presenceTtlSec?: number;
 };
 
 const UUID_PATTERN =
@@ -82,15 +84,16 @@ export async function riderRoutes(
     "/:id/location",
     {
       preHandler: [app.authenticate, requireRole("rider", "admin")],
-      // Pings are high frequency: allow 10 per second per rider, not the
-      // global per-IP budget. `:id` is the rider id. The hook runs after
-      // auth and validation so only real pings consume the rider's budget.
+      // Pings are high frequency: allow 10 per second per authenticated
+      // principal, not the global budget. The key is the JWT subject, never
+      // the path id: keying on `:id` would let any rider drain another
+      // rider's bucket with requests the ownership check then rejects.
       config: {
         rateLimit: {
           max: 10,
           timeWindow: 1000,
           hook: "preHandler",
-          keyGenerator: (request) => (request.params as { id: string }).id,
+          keyGenerator: (request) => request.user.sub,
         },
       },
       schema: {
@@ -108,7 +111,7 @@ export async function riderRoutes(
       // source of truth for liveness and the hot path stays one pipeline round
       // trip (the brief makes the Postgres update optional).
       const now = new Date();
-      await recordPing(app.redis, request.params.id, lat, lng, now);
+      await recordPing(app.redis, request.params.id, lat, lng, now, opts.presenceTtlSec);
       // Live tracking is a fan-out on top of the ping: a failure here (bad
       // query, Redis down) is logged and never turns a recorded ping into 500.
       try {

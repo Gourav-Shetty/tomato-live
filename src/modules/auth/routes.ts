@@ -54,7 +54,8 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     async (request, reply) => {
       const user = await registerCustomer(app.db, request.body);
       const token = signToken(app, user.id, user.role);
-      return reply.code(201).send({ token, user: toUserJson(user) });
+      // R1: every successful response is 200, including registration.
+      return reply.code(200).send({ token, user: toUserJson(user) });
     },
   );
 

@@ -74,6 +74,14 @@ export function parseWebhookEvent(rawBody: Buffer): PaymentWebhookEvent {
     throw new AppError("VALIDATION_ERROR", 400, "Webhook body is not valid JSON");
   }
 
+  // The brief pins `amount` as a number, but providers sometimes send a
+  // numeric string; coerce it before the shape check (a non-numeric string
+  // becomes NaN and is rejected below).
+  const rawAmount =
+    isRecord(payload) && isRecord(payload.data) ? payload.data.amount : undefined;
+  const amount =
+    typeof rawAmount === "string" && rawAmount.trim() !== "" ? Number(rawAmount) : rawAmount;
+
   if (
     !isRecord(payload) ||
     typeof payload.id !== "string" ||
@@ -81,7 +89,8 @@ export function parseWebhookEvent(rawBody: Buffer): PaymentWebhookEvent {
     typeof payload.type !== "string" ||
     !isRecord(payload.data) ||
     typeof payload.data.order_id !== "string" ||
-    typeof payload.data.amount !== "number"
+    typeof amount !== "number" ||
+    !Number.isFinite(amount)
   ) {
     throw new AppError("VALIDATION_ERROR", 400, "Webhook body does not match the payment event shape");
   }
@@ -89,7 +98,7 @@ export function parseWebhookEvent(rawBody: Buffer): PaymentWebhookEvent {
   return {
     id: payload.id,
     type: payload.type,
-    data: { order_id: payload.data.order_id, amount: payload.data.amount },
+    data: { order_id: payload.data.order_id, amount },
   };
 }
 

@@ -30,7 +30,8 @@ export type CreateOrderItemInput = {
 export type CreateOrderInput = {
   restaurant_id?: string;
   restaurantId?: string;
-  items?: CreateOrderItemInput[];
+  /** R9: a bare string is a line item with qty 1 and price 0. */
+  items?: (CreateOrderItemInput | string)[];
   delivery?: { lat: number; lng: number };
   delivery_lat?: number;
   delivery_lng?: number;
@@ -95,11 +96,12 @@ function normalize(body: CreateOrderInput): NormalizedBody {
     throw new AppError("VALIDATION_ERROR", 400, "restaurant_id is required");
   }
 
-  const items = (body.items ?? []).map((item) => ({
-    name: item.name,
-    qty: item.qty,
-    unit_price_cents: itemUnitPriceCents(item),
-  }));
+  const items = (body.items ?? []).map((item) =>
+    typeof item === "string"
+      ? // R9: a string item is just its name, one unit, no price.
+        { name: item, qty: 1, unit_price_cents: 0 }
+      : { name: item.name, qty: item.qty, unit_price_cents: itemUnitPriceCents(item) },
+  );
 
   let delivery: { lat: number; lng: number } | null = null;
   if (body.delivery !== undefined) {

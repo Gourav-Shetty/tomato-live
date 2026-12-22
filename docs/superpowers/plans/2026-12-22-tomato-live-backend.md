@@ -266,7 +266,7 @@ it("is hidden when eval mode is off", async () => { /* app with evalMode false â
 
 - [ ] **Step 3: Implement**
 
-Create users `eval-rider-<n>@tomato.test` (password random), rider rows spread within ~1 km of `near` (`near.lat + (Math.random()-0.5)*0.01`), restaurants and customers near the same point. `riders[].id` is `riders.id` (never the user id). Tokens are signed with the user's id and role. Use a transaction so a partial payload is never returned. Default capacity 2.
+Create users `eval-rider-<n>@tomato.test` (password random), rider rows and restaurants and customers near `near`. Restaurants are spread within ~1 km of `near` (`near.lat + (Math.random()-0.5)*0.01`) and carry Postgres coordinates; customers are plain users near the same point. Rider rows are created **without** a Redis GEO entry or presence key (deviation from the original wording): a grader must `POST /api/riders/:id/location`, as the simulator does, before dispatch can offer that rider an order. `riders[].id` is `riders.id` (never the user id). Tokens are signed with the user's id and role. Use a transaction so a partial payload is never returned. Default capacity 2.
 
 - [ ] **Step 4: Run tests and commit** - PASS; `git commit -m "feat: env-gated eval actor factory"`.
 

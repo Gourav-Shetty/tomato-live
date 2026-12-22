@@ -92,6 +92,7 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
   await app.register(riderRoutes, {
     prefix: "/api/riders",
     offerTimeoutQueue: deps.offerTimeoutQueue,
+    presenceTtlSec: config.presenceTtlSec,
   });
   await app.register(paymentRoutes, {
     prefix: "/api/payments",
