@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildApp } from "../../src/app.js";
 import { loadConfig } from "../../src/config.js";
 import { signToken, type Role } from "../../src/auth/guards.js";
+import { guardRephrase } from "../../src/modules/support/service.js";
 import {
   onlineKey,
   PRESENCE_TTL_SEC,
@@ -43,6 +44,12 @@ let noOrdersToken: string;
 let implicitOrdersToken: string;
 
 const MINUTE = 60_000;
+
+/** LLM env saved by beforeAll so a developer's exported key can't leak in. */
+let savedLlmEnv: { apiKey: string | undefined; provider: string | undefined } = {
+  apiKey: undefined,
+  provider: undefined,
+};
 
 async function insertUser(role: Role): Promise<string> {
   const id = randomUUID();
@@ -115,6 +122,15 @@ function ask(token: string | undefined, question: string, orderId?: string) {
 }
 
 beforeAll(async () => {
+  // The LLM branch is env-gated at request time: clear it so this suite never
+  // touches the network even when the developer or CI has a key exported.
+  savedLlmEnv = {
+    apiKey: process.env.LLM_API_KEY,
+    provider: process.env.LLM_PROVIDER,
+  };
+  delete process.env.LLM_API_KEY;
+  delete process.env.LLM_PROVIDER;
+
   stores = await createTestStores({ suffix: "_ask" });
   app = await buildApp(
     loadConfig({
@@ -152,6 +168,8 @@ beforeAll(async () => {
 afterAll(async () => {
   await app?.close();
   await closeTestStores(stores);
+  if (savedLlmEnv.apiKey !== undefined) process.env.LLM_API_KEY = savedLlmEnv.apiKey;
+  if (savedLlmEnv.provider !== undefined) process.env.LLM_PROVIDER = savedLlmEnv.provider;
 });
 
 describe("POST /api/support/ask", () => {
@@ -266,5 +284,77 @@ describe("POST /api/support/ask", () => {
     const res = await ask(customerToken, "where is my order?", randomUUID());
     expect(res.statusCode).toBe(404);
     expect(res.json().error.code).toBe("NOT_FOUND");
+  });
+
+  it("keeps the template when a configured model tries to add a fact", async () => {
+    const orderId = await insertOrder({ status: "READY", ageMinutes: 20 });
+    // The template for this order has no numbers; the fake model adds one and
+    // must be rejected by the guard, leaving the deterministic answer.
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        choices: [
+          {
+            message: {
+              content:
+                "Your order is READY - it is ready at the restaurant, about 3 km away.",
+            },
+          },
+        ],
+      }),
+    }));
+    vi.stubEnv("LLM_API_KEY", "test-key");
+    vi.stubEnv("LLM_PROVIDER", "test-provider");
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const res = await ask(customerToken, "where is my order?", orderId);
+
+      expect(res.statusCode).toBe(200);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(res.json().answer).not.toContain("3 km");
+      expect(res.json().answer).toBe("Your order is READY - it is ready at the restaurant.");
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("guardRephrase", () => {
+  const template =
+    "Your order is READY - it is ready at the restaurant. " +
+    "Your rider was last at 12.9700, 77.5900, seen just now.";
+
+  it("rejects a rephrase that adds a number", () => {
+    const candidate =
+      "Your order is READY - it is ready at the restaurant. " +
+      "Your rider was last at 12.9700, 77.5900, seen just now, about 3 km away.";
+    expect(guardRephrase(template, candidate)).toBe(template);
+  });
+
+  it("rejects a rephrase that drops a number", () => {
+    const candidate = "Your order is READY - it is ready at the restaurant.";
+    expect(guardRephrase(template, candidate)).toBe(template);
+  });
+
+  it("rejects a rephrase that changes a status", () => {
+    const candidate = template.replace("READY", "DELIVERED");
+    expect(guardRephrase(template, candidate)).toBe(template);
+  });
+
+  it("rejects a rephrase that drops the reason sentence but keeps the evidence", () => {
+    const delayTemplate =
+      "Your payment is still pending, so the order can't move forward yet " +
+      "(payment_status pending 6m0s after PLACED).";
+    const candidate = "Your order is being processed (payment_status pending 6m0s after PLACED).";
+    expect(guardRephrase(delayTemplate, candidate)).toBe(delayTemplate);
+  });
+
+  it("accepts a rephrase that only adds connective prose", () => {
+    const delayTemplate =
+      "Your payment is still pending, so the order can't move forward yet " +
+      "(payment_status pending 6m0s after PLACED).";
+    const candidate = `Here is what I found. ${delayTemplate}`;
+    expect(guardRephrase(delayTemplate, candidate)).toBe(candidate);
   });
 });

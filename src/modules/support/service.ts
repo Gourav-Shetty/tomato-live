@@ -201,6 +201,57 @@ function numberTokens(text: string): Set<string> {
   return new Set(text.match(/\d+(?:\.\d+)?/g) ?? []);
 }
 
+/** True when both sets hold exactly the same members. */
+function sameSet(a: Set<string>, b: Set<string>): boolean {
+  return a.size === b.size && [...a].every((value) => b.has(value));
+}
+
+/** Case- and whitespace-insensitive form for containment checks. */
+function normalizeText(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Split text into sentences, keeping terminal punctuation. A decimal point
+ * also splits ("12.97" -> "12." + "97"), which only makes the guard below
+ * more conservative: fragments must survive too.
+ */
+function splitSentences(text: string): string[] {
+  return (text.match(/[^.!?]+(?:[.!?]+|$)/g) ?? [])
+    .map((sentence) => sentence.trim())
+    .filter((sentence) => sentence !== "");
+}
+
+/** A sentence is factual when it carries a status word or a number. */
+const FACT_TOKEN = /\b(?:PLACED|ACCEPTED|READY|PICKED_UP|DELIVERED|CANCELLED)\b|\d/;
+
+/**
+ * The template's factual sentences: the ones a rephrase must keep verbatim.
+ * Everything else is connective prose the model may reword.
+ */
+function factualSentences(template: string): string[] {
+  return splitSentences(template).filter((sentence) => FACT_TOKEN.test(sentence));
+}
+
+/**
+ * Deterministic fact guard for an LLM rephrase.
+ *
+ * Returns `candidate` only when it holds exactly the template's numbers and
+ * status words (no additions, no drops, no changes) and still contains every
+ * factual sentence of the template verbatim (modulo case/whitespace).
+ * Otherwise returns `template`. This is the last line of defence: the model
+ * may reword connective prose, never the facts.
+ */
+export function guardRephrase(template: string, candidate: string): string {
+  const numbersEqual = sameSet(numberTokens(template), numberTokens(candidate));
+  const statusesEqual = sameSet(statusTokens(template), statusTokens(candidate));
+  const normalizedCandidate = normalizeText(candidate);
+  const factualKept = factualSentences(template).every((sentence) =>
+    normalizedCandidate.includes(normalizeText(sentence)),
+  );
+  return numbersEqual && statusesEqual && factualKept ? candidate : template;
+}
+
 /** Pull the assistant message out of an OpenAI-compatible response. */
 function extractRephrase(payload: unknown): string | null {
   if (typeof payload !== "object" || payload === null) return null;
@@ -216,15 +267,21 @@ function extractRephrase(payload: unknown): string | null {
  * Optionally reword `template` with an LLM, keeping it as the fallback.
  *
  * Disabled unless both `LLM_API_KEY` and `LLM_PROVIDER` are set, so tests and
- * the default deployment never touch the network. The rephrase is accepted
- * only when the status vocabulary and every number from the template survive
- * unchanged; anything else (error, timeout, drifted facts) returns the
- * template untouched.
+ * the default deployment never touch the network. Without any tool facts there
+ * is nothing safe to rephrase, so the template is returned as is. A rephrase
+ * is accepted only through `guardRephrase`; anything else (error, timeout,
+ * drifted facts) returns the template untouched.
  */
 async function maybeRephrase(template: string, facts: string[]): Promise<string> {
   const apiKey = process.env.LLM_API_KEY;
   const provider = process.env.LLM_PROVIDER;
-  if (apiKey === undefined || apiKey === "" || provider === undefined || provider === "") {
+  if (
+    facts.length === 0 ||
+    apiKey === undefined ||
+    apiKey === "" ||
+    provider === undefined ||
+    provider === ""
+  ) {
     return template;
   }
 
@@ -256,15 +313,7 @@ async function maybeRephrase(template: string, facts: string[]): Promise<string>
     if (!response.ok) return template;
     const rephrased = extractRephrase(await response.json());
     if (rephrased === null) return template;
-
-    // Deterministic guard: the model may reword, not rewrite the facts.
-    const before = statusTokens(template);
-    const after = statusTokens(rephrased);
-    const statusesKept =
-      before.size === after.size && [...before].every((status) => after.has(status));
-    const afterNumbers = numberTokens(rephrased);
-    const numbersKept = [...numberTokens(template)].every((n) => afterNumbers.has(n));
-    return statusesKept && numbersKept ? rephrased : template;
+    return guardRephrase(template, rephrased);
   } catch {
     // A rephrase is best effort: network failures keep the template.
     return template;
