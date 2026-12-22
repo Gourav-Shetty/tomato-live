@@ -11,6 +11,7 @@ import type { OfferTimeoutJobData } from "./modules/dispatch/queue.js";
 import { authRoutes } from "./modules/auth/routes.js";
 import { evalRoutes } from "./modules/eval/routes.js";
 import { orderRoutes } from "./modules/orders/routes.js";
+import { paymentRoutes } from "./modules/payments/routes.js";
 import { riderRoutes } from "./modules/riders/routes.js";
 import { errorHandler, notFoundHandler, registerOpenApi } from "./errors.js";
 
@@ -65,6 +66,10 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
   await app.register(riderRoutes, {
     prefix: "/api/riders",
     offerTimeoutQueue: deps.offerTimeoutQueue,
+  });
+  await app.register(paymentRoutes, {
+    prefix: "/api/payments",
+    webhookSecret: config.webhookSecret,
   });
   if (config.evalMode) {
     await app.register(evalRoutes, { prefix: "/api/eval" });
