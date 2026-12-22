@@ -385,7 +385,7 @@ export async function handleOrderTrack(
   request: FastifyRequest<{ Params: { id: string } }>,
   reply: FastifyReply,
 ): Promise<void> {
-  const order = await getOrder({ db: app.db }, request.params.id, {
+  const order = await getOrder({ db: app.db, redis: app.redis }, request.params.id, {
     userId: request.user.sub,
     role: request.user.role,
   });

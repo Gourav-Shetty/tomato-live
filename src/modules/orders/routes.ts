@@ -100,7 +100,17 @@ export async function orderRoutes(app: FastifyInstance): Promise<void> {
     async (request, reply) => {
       const header = request.headers["idempotency-key"];
       const key = typeof header === "string" ? header : undefined;
-      const { order } = await createOrder({ db: app.db }, request.user.sub, request.body, key);
+      const { order } = await createOrder(
+        {
+          db: app.db,
+          redis: app.redis,
+          // Surge counters are a hint: a failure is logged, never a 500.
+          onError: (error) => request.log.warn({ err: error }, "surge update failed"),
+        },
+        request.user.sub,
+        request.body,
+        key,
+      );
       return reply.code(200).send(order);
     },
   );
@@ -117,10 +127,18 @@ export async function orderRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (request) =>
-      getOrder({ db: app.db }, request.params.id, {
-        userId: request.user.sub,
-        role: request.user.role,
-      }),
+      getOrder(
+        {
+          db: app.db,
+          redis: app.redis,
+          onError: (error) => request.log.warn({ err: error }, "surge read failed"),
+        },
+        request.params.id,
+        {
+          userId: request.user.sub,
+          role: request.user.role,
+        },
+      ),
   );
 
   app.post<{ Params: { id: string }; Body: { status: OrderStatus } }>(

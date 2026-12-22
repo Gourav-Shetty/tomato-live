@@ -5,6 +5,7 @@ import type { Pool, PoolClient } from "pg";
 import { onlineKey, RIDERS_GEO_KEY } from "../riders/presence.js";
 import { haversineMeters, type LatLng } from "../tracking/eta.js";
 import { publishEvent } from "../tracking/pubsub.js";
+import { computeSurge, rankCandidates } from "./surge.js";
 import {
   DISPATCH_JOB_NAME,
   dispatchRetryJobId,
@@ -200,15 +201,21 @@ export async function findBatchCandidate(
 }
 
 /**
- * Pick the nearest rider that is online, has no pending offer, has a free
- * slot, and has not already been tried for this order. `candidateIds` comes
- * from GEOSEARCH, so it is already nearest-first.
+ * Pick the rider with the best effective distance among those that are
+ * online, have no pending offer, have a free slot, and have not already been
+ * tried for this order. `candidateIds` comes from GEOSEARCH.
+ *
+ * Distance is straight-line from the restaurant, but the sort key is
+ * `rankCandidate(distance, surge) = distance / surge`: a rider in a scarcer
+ * (higher-surge) cell counts as closer. Ties keep the GEO index's nearest-first
+ * order because the sort is stable.
  */
 async function pickRider(
   client: PoolClient,
   redis: Redis,
   orderId: string,
   candidateIds: string[],
+  restaurant: LatLng,
 ): Promise<string | null> {
   if (candidateIds.length === 0) return null;
 
@@ -235,6 +242,7 @@ async function pickRider(
   );
   const byId = new Map(facts.rows.map((row) => [row.id, row]));
 
+  const eligible: string[] = [];
   for (const riderId of online) {
     const rider = byId.get(riderId);
     if (rider === undefined) continue;
@@ -244,9 +252,28 @@ async function pickRider(
     // A rider already carrying work is only reachable through the batch path,
     // which applies the route-fit gate; the free-rider path stays free riders.
     if (rider.active > 0) continue;
-    return riderId;
+    eligible.push(riderId);
   }
-  return null;
+  if (eligible.length <= 1) return eligible[0] ?? null;
+
+  // GEOSEARCH returns ids only, so fetch the positions once: they give each
+  // candidate's distance from the restaurant and the cell whose surge ranks it.
+  const positions = await redis.geopos(RIDERS_GEO_KEY, ...eligible);
+  const now = new Date();
+  const ranked: Array<{ riderId: string; distanceMeters: number; surge: number }> = [];
+  for (let index = 0; index < eligible.length; index += 1) {
+    const geo = positions[index];
+    if (geo === null || geo === undefined) continue;
+    // GEO coordinates come back as [longitude, latitude] strings.
+    const point = { lat: Number(geo[1]), lng: Number(geo[0]) };
+    if (!Number.isFinite(point.lat) || !Number.isFinite(point.lng)) continue;
+    ranked.push({
+      riderId: eligible[index],
+      distanceMeters: haversineMeters(restaurant, point),
+      surge: await computeSurge({ redis }, point, now),
+    });
+  }
+  return rankCandidates(ranked)[0]?.riderId ?? null;
 }
 
 /**
@@ -334,7 +361,10 @@ async function planDispatch(
     );
     const candidates = (rawCandidates as unknown[]).map((member) => String(member));
 
-    riderId = await pickRider(client, deps.redis, orderId, candidates);
+    riderId = await pickRider(client, deps.redis, orderId, candidates, {
+      lat: order.restaurant_lat,
+      lng: order.restaurant_lng,
+    });
   }
   if (riderId === null) return { kind: "no_rider" };
 

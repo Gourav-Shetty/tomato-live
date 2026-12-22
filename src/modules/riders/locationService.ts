@@ -1,6 +1,7 @@
 import type { Redis } from "ioredis";
 import type { Pool } from "pg";
 import { AppError } from "../../errors.js";
+import { queueRiderSupply } from "../dispatch/surge.js";
 import type { OrderRow } from "../orders/serializer.js";
 import { estimateEtaSeconds, type LatLng } from "../tracking/eta.js";
 import { publishOrderEvent } from "../tracking/pubsub.js";
@@ -61,13 +62,15 @@ export async function recordPing(
   // Redis GEO only indexes latitudes within the Web-Mercator limit; a ping at
   // the poles is still a valid ping, so clamp just the index value.
   const geoLat = Math.max(-GEO_MAX_LAT, Math.min(GEO_MAX_LAT, lat));
-  const results = await redis
+  const pipeline = redis
     .pipeline()
     // GEOADD takes longitude before latitude.
     .geoadd(RIDERS_GEO_KEY, lng, geoLat, riderId)
     .set(onlineKey(riderId), String(at), "EX", PRESENCE_TTL_SEC)
-    .zadd(RIDERS_LAST_PING_KEY, at, riderId)
-    .exec();
+    .zadd(RIDERS_LAST_PING_KEY, at, riderId);
+  // The ping is also the surge supply signal for the rider's grid cell.
+  queueRiderSupply(pipeline, { lat, lng }, riderId, now);
+  const results = await pipeline.exec();
 
   if (results) {
     for (const [error] of results) {

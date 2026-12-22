@@ -40,6 +40,8 @@ export type OrderJson = {
   total: number;
   total_cents: number;
   currency: "INR";
+  /** Current surge multiplier of the order's area, 1 when unknown. */
+  surge: number;
   items: OrderItemJson[];
   restaurant_id: string;
   customer_id: string;
@@ -54,16 +56,24 @@ export function toRupees(cents: number): number {
 
 /**
  * Serialize an order row plus its items to the contract JSON:
- * `id`, `status`, `total`, `total_cents`, `currency`, `items`,
+ * `id`, `status`, `total`, `total_cents`, `currency`, `surge`, `items`,
  * `restaurant_id`, `customer_id`, `rider_id`, `created_at`.
+ *
+ * `surge` is the current multiplier of the order's area, computed by the
+ * caller that has Redis; it defaults to the base multiplier.
  */
-export function serializeOrder(row: OrderRow, items: OrderItemRow[]): OrderJson {
+export function serializeOrder(
+  row: OrderRow,
+  items: OrderItemRow[],
+  surge = 1,
+): OrderJson {
   return {
     id: row.id,
     status: row.status,
     total: toRupees(row.total_cents),
     total_cents: row.total_cents,
     currency: "INR",
+    surge,
     items: items.map((item) => ({
       name: item.name,
       qty: item.qty,

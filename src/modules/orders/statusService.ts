@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from "pg";
 import type { Redis } from "ioredis";
 import { AppError } from "../../errors.js";
 import type { Role } from "../../auth/guards.js";
+import { computeSurge } from "../dispatch/surge.js";
 import { publishOrderEvent } from "../tracking/pubsub.js";
 import {
   serializeOrder,
@@ -68,6 +69,33 @@ async function loadItems(client: PoolClient, orderId: string): Promise<OrderItem
     [orderId],
   );
   return res.rows;
+}
+
+/**
+ * Current surge of the order's restaurant area, or the base multiplier when
+ * Redis is absent or the read fails.
+ *
+ * A failed read is deliberately not reported through `onError`: that channel
+ * is the post-commit publish contract, and a missing multiplier only costs a
+ * display hint - the status change itself is unaffected.
+ */
+async function orderSurge(
+  client: PoolClient,
+  deps: StatusDeps,
+  restaurantId: string,
+): Promise<number> {
+  if (!deps.redis) return 1;
+  try {
+    const res = await client.query<{ lat: number; lng: number }>(
+      "SELECT lat, lng FROM restaurants WHERE id = $1",
+      [restaurantId],
+    );
+    const row = res.rows[0];
+    if (row === undefined) return 1;
+    return await computeSurge({ redis: deps.redis }, row, new Date());
+  } catch {
+    return 1;
+  }
 }
 
 /**
@@ -177,6 +205,7 @@ async function applyStatusChange(
     const from = order.status as OrderStatus;
     const items = await loadItems(client, orderId);
     const context = await loadActorContext(client, order, actor);
+    const surge = await orderSurge(client, deps, order.restaurant_id);
 
     // Re-posting the current status is a 200 no-op: no event, no update.
     if (from === to) {
@@ -184,7 +213,7 @@ async function applyStatusChange(
         throw new AppError("FORBIDDEN", 403, "Forbidden", { order_id: orderId });
       }
       await client.query("COMMIT");
-      return { order: serializeOrder(order, items), changed: false };
+      return { order: serializeOrder(order, items, surge), changed: false };
     }
 
     const transition = canTransition(from, to, context);
@@ -215,7 +244,7 @@ async function applyStatusChange(
     await applyDeliveryChange(client, orderId, to);
 
     await client.query("COMMIT");
-    return { order: serializeOrder(updated.rows[0], items), changed: true };
+    return { order: serializeOrder(updated.rows[0], items, surge), changed: true };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
     throw error;

@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
+import type { Redis } from "ioredis";
 import type { Pool } from "pg";
 import { AppError } from "../../errors.js";
 import type { Role } from "../../auth/guards.js";
+import { computeSurge, recordOrderDemand } from "../dispatch/surge.js";
+import type { LatLng } from "../tracking/eta.js";
 import {
   serializeOrder,
   type OrderItemRow,
@@ -36,7 +39,16 @@ export type CreateOrderInput = {
 };
 
 /** What the service needs from the app. */
-export type OrderDeps = { db: Pool };
+export type OrderDeps = {
+  db: Pool;
+  /**
+   * Redis for the surge counters and multiplier. Without it order JSON still
+   * carries `surge` (the base multiplier); only the live value is skipped.
+   */
+  redis?: Redis;
+  /** Receives best-effort surge failures; they never fail the request. */
+  onError?: (error: unknown) => void;
+};
 
 /** The caller, from the JWT: user id plus role. */
 export type OrderActor = { userId: string; role: Role };
@@ -135,6 +147,30 @@ function resolveTotalCents(body: NormalizedBody): number {
 }
 
 /**
+ * Current surge for a point, or the base multiplier when Redis is absent or
+ * the read fails: a pricing hint must never fail an order request.
+ */
+async function currentSurge(deps: OrderDeps, point: LatLng): Promise<number> {
+  if (!deps.redis) return 1;
+  try {
+    return await computeSurge({ redis: deps.redis }, point, new Date());
+  } catch (error) {
+    deps.onError?.(error);
+    return 1;
+  }
+}
+
+/** Best-effort demand write; a lost entry only skews the next multiplier. */
+async function recordDemand(deps: OrderDeps, point: LatLng, orderId: string): Promise<void> {
+  if (!deps.redis) return;
+  try {
+    await recordOrderDemand(deps.redis, point, orderId, new Date());
+  } catch (error) {
+    deps.onError?.(error);
+  }
+}
+
+/**
  * Create an order for `userId` (a customer), idempotently when a key is given.
  *
  * The order, its items and the stored response for the idempotency key commit
@@ -208,6 +244,7 @@ export async function createOrder(
     // The restaurant's coordinates stand in for an omitted delivery point.
     const deliveryLat = normalized.delivery?.lat ?? restaurant.rows[0].lat;
     const deliveryLng = normalized.delivery?.lng ?? restaurant.rows[0].lng;
+    const restaurantPoint: LatLng = { lat: restaurant.rows[0].lat, lng: restaurant.rows[0].lng };
 
     const inserted = await client.query<OrderRow>(
       `INSERT INTO orders (customer_id, restaurant_id, total_cents, delivery_lat, delivery_lng)
@@ -229,7 +266,10 @@ export async function createOrder(
       items.push(insertedItem.rows[0]);
     }
 
-    const order = serializeOrder(row, items);
+    // The multiplier is read before this order's own demand is recorded, so
+    // the response and the stored idempotency body agree on replay.
+    const surge = await currentSurge(deps, restaurantPoint);
+    const order = serializeOrder(row, items, surge);
 
     if (key !== undefined) {
       // Stored inside the same transaction: a replay can never observe a key
@@ -243,6 +283,9 @@ export async function createOrder(
     }
 
     await client.query("COMMIT");
+    // After commit: the counter is not transactional and a rolled-back order
+    // must never leave demand behind.
+    await recordDemand(deps, restaurantPoint, row.id);
     return { order, replayed: false };
   } catch (error) {
     // The replay path already rolled back; a second ROLLBACK only warns.
@@ -313,5 +356,13 @@ export async function getOrder(
     "SELECT name, qty, unit_price_cents FROM order_items WHERE order_id = $1 ORDER BY id",
     [orderId],
   );
-  return serializeOrder(order, items.rows);
+  // Surge is a live hint of the order's area, read only after access is
+  // granted; without Redis (or on a failed read) it stays at the base value.
+  const restaurant = await deps.db.query<LatLng>(
+    "SELECT lat, lng FROM restaurants WHERE id = $1",
+    [order.restaurant_id],
+  );
+  const point = restaurant.rows[0];
+  const surge = point === undefined ? 1 : await currentSurge(deps, point);
+  return serializeOrder(order, items.rows, surge);
 }
