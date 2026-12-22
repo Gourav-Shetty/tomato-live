@@ -38,6 +38,8 @@ export const DEFAULT_WEBHOOK_SECRET = "whsec_aiopen_r2_test";
 
 /** How far past `--duration` the riders keep working while dispatch settles. */
 const SETTLE_MAX_MS = 15_000;
+/** Minimum gap between over-capacity probes for one rider. */
+const PROBE_INTERVAL_MS = 5_000;
 
 const USAGE = `Usage: npx tsx scripts/simulate.ts [options]
 
@@ -356,6 +358,11 @@ type RiderState = {
   maxActive: number;
   accepted: number;
   rejected: number;
+  /** Accepts attempted while the rider was already at capacity. */
+  capacityProbes: number;
+  /** Probes the server wrongly accepted: a real over-capacity assignment. */
+  capacityProbeAssignments: number;
+  lastProbeAt: number;
 };
 
 type OrderState = {
@@ -391,6 +398,8 @@ type SimContext = {
   stopped: boolean;
   orders: Map<string, OrderState>;
   riders: RiderState[];
+  /** Customer actor, used to re-read orders during the final checks. */
+  customer: EvalActor | null;
   counters: Counters;
   deliveryTasks: Set<Promise<void>>;
 };
@@ -402,6 +411,8 @@ export type SimulationSummary = {
   orders_created: number;
   orders_paid: number;
   orders_ready: number;
+  /** Orders that never reached READY, for any reason (create/pay/status). */
+  setup_failures: number;
   riders: number;
   duration_seconds: number;
   offered_orders: number;
@@ -412,6 +423,8 @@ export type SimulationSummary = {
   assignment_latency_ms: { p50: number; p95: number };
   accepts_succeeded: number;
   accepts_rejected: number;
+  capacity_probes: number;
+  capacity_probe_assignments: number;
   ping_failures: number;
   status_failures: number;
   delivery_failures: number;
@@ -421,8 +434,37 @@ export type SimulationSummary = {
   api_capacity_violations: number;
   db_double_assignments: number | null;
   db_capacity_violations: number | null;
-  orders_without_rider_or_offer: number;
+  /** Unassigned orders that were not READY with a pending offer at the end. */
+  orders_without_current_offer: number;
 };
+
+/** Everything the pass gate needs to know about a finished run. */
+export type PassGateInput = {
+  ordersRequested: number;
+  ordersPaid: number;
+  ordersReady: number;
+  doubleAssignments: number;
+  capacityViolations: number;
+  ordersWithoutRiderOrOffer: number;
+};
+
+/**
+ * The pass gate for one run.
+ *
+ * A run only passes when every requested order was placed, paid and made
+ * READY - a run where nothing got through must never exit 0 - and when no
+ * dispatch invariant was violated: no double assignment, no rider over
+ * capacity, no unassigned order left without a current offer.
+ */
+export function summaryOk(input: PassGateInput): boolean {
+  return (
+    input.ordersPaid === input.ordersRequested &&
+    input.ordersReady === input.ordersPaid &&
+    input.doubleAssignments === 0 &&
+    input.capacityViolations === 0 &&
+    input.ordersWithoutRiderOrOffer === 0
+  );
+}
 
 function createContext(opts: SimulateOptions): SimContext {
   const startedAt = Date.now();
@@ -433,6 +475,7 @@ function createContext(opts: SimulateOptions): SimContext {
     stopped: false,
     orders: new Map(),
     riders: [],
+    customer: null,
     counters: {
       ordersCreated: 0,
       ordersPaid: 0,
@@ -489,6 +532,9 @@ async function createActors(
     maxActive: 0,
     accepted: 0,
     rejected: 0,
+    capacityProbes: 0,
+    capacityProbeAssignments: 0,
+    lastProbeAt: 0,
   }));
   return { restaurant, customer };
 }
@@ -681,7 +727,19 @@ async function workLoop(ctx: SimContext, rider: RiderState): Promise<void> {
         order.everOffered = true;
         order.firstOfferAt ??= seenAt;
       }
-      if (offers.length === 0 || rider.active >= rider.actor.capacity) continue;
+      if (offers.length === 0) continue;
+
+      // At capacity a rider must not accept - with one exception: the
+      // over-capacity probe. A pending offer while the rider is full is a rare
+      // window, and there the server's answer is the assertion: a 409 is the
+      // expected refusal, a 200 would mean capacity was not enforced.
+      const atCapacity = rider.active >= rider.actor.capacity;
+      const probe = atCapacity && Date.now() - rider.lastProbeAt >= PROBE_INTERVAL_MS;
+      if (atCapacity && !probe) continue;
+      if (probe) {
+        rider.lastProbeAt = Date.now();
+        rider.capacityProbes += 1;
+      }
 
       const offer = pick(offers);
       await sleepWhile(randomInt(50, 350), stopped);
@@ -699,6 +757,7 @@ async function workLoop(ctx: SimContext, rider: RiderState): Promise<void> {
         continue;
       }
 
+      if (probe) rider.capacityProbeAssignments += 1;
       rider.accepted += 1;
       rider.active += 1;
       rider.maxActive = Math.max(rider.maxActive, rider.active);
@@ -786,43 +845,151 @@ type DbChecks = { doubleAssignments: number; capacityViolations: number };
  * orders and riders so old data in a shared database never counts:
  * - an order with more than one non-cancelled delivery, or more than one
  *   distinct rider on its deliveries, was double-assigned;
- * - a rider with more active deliveries than its capacity was over capacity
- *   at the moment the check runs.
+ * - a rider whose deliveries ever overlapped more than its capacity was over
+ *   capacity at some point. Concurrency comes from the delivery intervals
+ *   (assigned_at until delivered_at, or now while still active), not from a
+ *   single end-of-run snapshot, so a violation that has since been delivered
+ *   is still seen. Cancelled deliveries are ignored: the table has no
+ *   cancellation timestamp to end their interval.
  */
 async function databaseChecks(
-  databaseUrl: string,
+  pool: Pool,
   orderIds: string[],
   riderIds: string[],
 ): Promise<DbChecks> {
-  const pool = new Pool({ connectionString: databaseUrl, max: 1 });
-  try {
-    const double = await pool.query<{ n: number }>(
-      `SELECT count(*)::int AS n
-         FROM (SELECT order_id
-                 FROM deliveries
-                WHERE order_id = ANY($1::uuid[]) AND status <> 'cancelled'
-                GROUP BY order_id
-               HAVING count(*) > 1 OR count(DISTINCT rider_id) > 1) doubled`,
-      [orderIds],
+  const double = await pool.query<{ n: number }>(
+    `SELECT count(*)::int AS n
+       FROM (SELECT order_id
+               FROM deliveries
+              WHERE order_id = ANY($1::uuid[]) AND status <> 'cancelled'
+              GROUP BY order_id
+             HAVING count(*) > 1 OR count(DISTINCT rider_id) > 1) doubled`,
+    [orderIds],
+  );
+  const capacity = await pool.query<{ n: number }>(
+    `WITH events AS (
+       SELECT rider_id, assigned_at AS at, 1 AS delta
+         FROM deliveries
+        WHERE rider_id = ANY($1::uuid[]) AND status <> 'cancelled'
+       UNION ALL
+       SELECT rider_id, COALESCE(delivered_at, now()) AS at, -1 AS delta
+         FROM deliveries
+        WHERE rider_id = ANY($1::uuid[]) AND status <> 'cancelled'
+     ),
+     running AS (
+       -- -1 sorts before +1 on a tie: a delivery ending as another starts
+       -- is a handoff, not an overlap.
+       SELECT rider_id, sum(delta) OVER (PARTITION BY rider_id ORDER BY at, delta) AS concurrent
+         FROM events
+     ),
+     peaks AS (
+       SELECT rider_id, max(concurrent)::int AS peak
+         FROM running
+        GROUP BY rider_id
+     )
+     SELECT count(*)::int AS n
+       FROM peaks
+       JOIN riders r ON r.id = peaks.rider_id
+      WHERE peaks.peak > r.capacity`,
+    [riderIds],
+  );
+  return {
+    doubleAssignments: double.rows[0].n,
+    capacityViolations: capacity.rows[0].n,
+  };
+}
+
+type OrderSnapshot = { status: string; rider_id: string | null };
+
+function isOrderSnapshot(body: unknown): body is OrderSnapshot {
+  return (
+    isObject(body) &&
+    typeof body.status === "string" &&
+    (body.rider_id === null || typeof body.rider_id === "string")
+  );
+}
+
+/** The order's current state, straight from `GET /api/orders/:id`. */
+async function getOrderSnapshot(
+  ctx: SimContext,
+  orderId: string,
+  token: string,
+): Promise<OrderSnapshot | null> {
+  const res = await requestJson(ctx.opts.baseUrl, "GET", `/api/orders/${orderId}`, { token });
+  if (res.status !== 200 || !isOrderSnapshot(res.body)) return null;
+  return res.body;
+}
+
+/** Order ids with a pending offer, from every rider's listing; null when unknown. */
+async function pendingOffersFromApi(ctx: SimContext): Promise<Set<string> | null> {
+  const pending = new Set<string>();
+  for (const rider of ctx.riders) {
+    const listed = await requestJson(
+      ctx.opts.baseUrl,
+      "GET",
+      `/api/riders/${rider.actor.id}/offers`,
+      { token: rider.actor.token },
     );
-    const capacity = await pool.query<{ n: number }>(
-      `SELECT count(*)::int AS n
-         FROM (SELECT r.id
-                 FROM riders r
-                 JOIN deliveries d
-                   ON d.rider_id = r.id AND d.status IN ('assigned', 'picked_up')
-                WHERE r.id = ANY($1::uuid[])
-                GROUP BY r.id, r.capacity
-               HAVING count(*) > r.capacity) over_capacity`,
-      [riderIds],
-    );
-    return {
-      doubleAssignments: double.rows[0].n,
-      capacityViolations: capacity.rows[0].n,
-    };
-  } finally {
-    await pool.end();
+    if (listed.status !== 200 || !isOffersBody(listed.body)) return null;
+    for (const offer of listed.body.offers) pending.add(offer.order_id);
   }
+  return pending;
+}
+
+/** Order ids with a pending offer, straight from Postgres (exact and cheap). */
+async function pendingOffersFromDb(pool: Pool, orderIds: string[]): Promise<Set<string>> {
+  if (orderIds.length === 0) return new Set();
+  const res = await pool.query<{ order_id: string }>(
+    "SELECT DISTINCT order_id FROM offers WHERE order_id = ANY($1::uuid[]) AND status = 'pending'",
+    [orderIds],
+  );
+  return new Set(res.rows.map((row) => row.order_id));
+}
+
+/**
+ * Unassigned orders that are not READY with a current pending offer.
+ *
+ * Local state can be stale, so each order is re-read from the API: only a
+ * READY, riderless order needs an offer. A dispatch retry may sit between two
+ * offers, so one retry window is allowed before an order counts as failed.
+ * When the pending offers cannot be listed, an order that was offered at
+ * least once is given the benefit of the doubt instead of inventing a
+ * violation.
+ */
+async function countWithoutCurrentOffer(
+  ctx: SimContext,
+  pool: Pool | null,
+  orderIds: string[],
+): Promise<number> {
+  const unassigned = [...ctx.orders.values()].filter(
+    (order) => order.readyAt !== null && !order.assigned,
+  );
+  const customer = ctx.customer;
+  if (unassigned.length === 0 || customer === null) return 0;
+
+  const listPending = (): Promise<Set<string> | null> =>
+    pool !== null ? pendingOffersFromDb(pool, orderIds) : pendingOffersFromApi(ctx);
+
+  const check = async (pending: Set<string> | null): Promise<string[]> => {
+    const offenders: string[] = [];
+    for (const order of unassigned) {
+      const snapshot = await getOrderSnapshot(ctx, order.id, customer.token);
+      if (snapshot === null) continue; // unknown: never invent a violation
+      // Assigned, or no longer READY (a setup failure counted elsewhere).
+      if (snapshot.rider_id !== null || snapshot.status !== "READY") continue;
+      const hasOffer = pending !== null ? pending.has(order.id) : order.everOffered;
+      if (!hasOffer) offenders.push(order.id);
+    }
+    return offenders;
+  };
+
+  let offenders = await check(await listPending());
+  if (offenders.length > 0) {
+    // The dispatch retry delay is 5 s: give a between-offers order one window.
+    await sleep(5_500);
+    offenders = await check(await listPending());
+  }
+  return offenders.length;
 }
 
 /** Tally the run and check the invariants from the API's answers and from Postgres. */
@@ -830,7 +997,6 @@ async function finalChecks(ctx: SimContext): Promise<SimulationSummary> {
   const ready = [...ctx.orders.values()].filter((order) => order.readyAt !== null);
   const assigned = ready.filter((order) => order.assigned);
   const offered = ready.filter((order) => order.everOffered);
-  const neverOffered = ready.filter((order) => !order.assigned && !order.everOffered).length;
 
   const offerLatencies = ready.flatMap((order) =>
     order.readyAt !== null && order.firstOfferAt !== null ? [order.firstOfferAt - order.readyAt] : [],
@@ -843,34 +1009,45 @@ async function finalChecks(ctx: SimContext): Promise<SimulationSummary> {
     (order) => order.acceptedDeliveries > 1 || order.riderIds.size > 1,
   ).length;
   const apiCapacityViolations = ctx.riders.filter(
-    (rider) => rider.maxActive > rider.actor.capacity,
+    (rider) => rider.maxActive > rider.actor.capacity || rider.capacityProbeAssignments > 0,
   ).length;
+  const capacityProbes = ctx.riders.reduce((sum, rider) => sum + rider.capacityProbes, 0);
+  const capacityProbeAssignments = ctx.riders.reduce(
+    (sum, rider) => sum + rider.capacityProbeAssignments,
+    0,
+  );
 
+  const orderIds = [...ctx.orders.keys()];
+  const riderIds = ctx.riders.map((rider) => rider.actor.id);
   let db: DbChecks | null = null;
+  let ordersWithoutCurrentOffer: number;
   if (ctx.opts.databaseUrl !== undefined && ctx.opts.databaseUrl !== "") {
+    const pool = new Pool({ connectionString: ctx.opts.databaseUrl, max: 1 });
     try {
-      db = await databaseChecks(
-        ctx.opts.databaseUrl,
-        [...ctx.orders.keys()],
-        ctx.riders.map((rider) => rider.actor.id),
-      );
+      db = await databaseChecks(pool, orderIds, riderIds);
+      ordersWithoutCurrentOffer = await countWithoutCurrentOffer(ctx, pool, orderIds);
     } catch (error) {
       warn(`database checks skipped: ${errorMessage(error)}`);
+      ordersWithoutCurrentOffer = await countWithoutCurrentOffer(ctx, null, orderIds);
+    } finally {
+      await pool.end();
     }
   } else {
     warn("database checks skipped: no DATABASE_URL");
+    ordersWithoutCurrentOffer = await countWithoutCurrentOffer(ctx, null, orderIds);
   }
 
   const doubleAssignments = Math.max(apiDoubleAssignments, db?.doubleAssignments ?? 0);
   const capacityViolations = Math.max(apiCapacityViolations, db?.capacityViolations ?? 0);
 
-  return {
-    ok: doubleAssignments === 0 && capacityViolations === 0 && neverOffered === 0,
+  const summary: SimulationSummary = {
+    ok: false,
     base_url: ctx.opts.baseUrl,
     orders_requested: ctx.opts.orders,
     orders_created: ctx.counters.ordersCreated,
     orders_paid: ctx.counters.ordersPaid,
     orders_ready: ctx.counters.ordersReady,
+    setup_failures: ctx.opts.orders - ctx.counters.ordersReady,
     riders: ctx.opts.riders,
     duration_seconds: ctx.opts.durationSec,
     offered_orders: offered.length,
@@ -887,6 +1064,8 @@ async function finalChecks(ctx: SimContext): Promise<SimulationSummary> {
     },
     accepts_succeeded: ctx.counters.acceptsSucceeded,
     accepts_rejected: ctx.counters.acceptsRejected,
+    capacity_probes: capacityProbes,
+    capacity_probe_assignments: capacityProbeAssignments,
     ping_failures: ctx.counters.pingFailures,
     status_failures: ctx.counters.statusFailures,
     delivery_failures: ctx.counters.deliveryFailures,
@@ -896,8 +1075,17 @@ async function finalChecks(ctx: SimContext): Promise<SimulationSummary> {
     api_capacity_violations: apiCapacityViolations,
     db_double_assignments: db?.doubleAssignments ?? null,
     db_capacity_violations: db?.capacityViolations ?? null,
-    orders_without_rider_or_offer: neverOffered,
+    orders_without_current_offer: ordersWithoutCurrentOffer,
   };
+  summary.ok = summaryOk({
+    ordersRequested: summary.orders_requested,
+    ordersPaid: summary.orders_paid,
+    ordersReady: summary.orders_ready,
+    doubleAssignments: summary.double_assignments,
+    capacityViolations: summary.capacity_violations,
+    ordersWithoutRiderOrOffer: summary.orders_without_current_offer,
+  });
+  return summary;
 }
 
 /** Print the machine-readable summary line and a human one-liner. */
@@ -937,6 +1125,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
 
   try {
     const { restaurant, customer } = await createActors(ctx);
+    ctx.customer = customer;
     for (const rider of ctx.riders) {
       riderTasks.push(pingLoop(ctx, rider), workLoop(ctx, rider));
     }

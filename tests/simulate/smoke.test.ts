@@ -154,5 +154,17 @@ describe("scripts/simulate.ts", () => {
     const output = `${result.stdout}\n${result.stderr}`;
     expect(result.code, output).toBe(0);
     expect(result.stdout).toContain("double_assignments: 0");
+    expect(result.stdout).toContain("capacity_violations: 0");
+
+    const summaryLine = result.stdout
+      .split(/\r?\n/)
+      .find((line) => line.startsWith("SIMULATION_SUMMARY "));
+    if (summaryLine === undefined) throw new Error(`no SIMULATION_SUMMARY line in\n${output}`);
+    const summary = JSON.parse(summaryLine.slice("SIMULATION_SUMMARY ".length)) as {
+      ok: boolean;
+      capacity_violations: number;
+    };
+    expect(summary.ok).toBe(true);
+    expect(summary.capacity_violations).toBe(0);
   }, 180_000);
 });
