@@ -105,6 +105,42 @@ async function loadActorContext(
   };
 }
 
+/**
+ * Move the order's delivery row along with the order.
+ *
+ * Each update is guarded by the delivery's current status, so a repeated
+ * transition (or a delivery already in a terminal state) cannot double-apply.
+ * Releasing the rider's active delivery (`assigned`/`picked_up`) is what gives
+ * their capacity back; the capacity rule itself lives in the accept service.
+ */
+async function applyDeliveryChange(
+  client: PoolClient,
+  orderId: string,
+  to: OrderStatus,
+): Promise<void> {
+  if (to === "PICKED_UP") {
+    await client.query(
+      `UPDATE deliveries
+          SET status = 'picked_up', picked_up_at = now()
+        WHERE order_id = $1 AND status = 'assigned'`,
+      [orderId],
+    );
+  } else if (to === "DELIVERED") {
+    await client.query(
+      `UPDATE deliveries
+          SET status = 'delivered', delivered_at = now()
+        WHERE order_id = $1 AND status IN ('assigned', 'picked_up')`,
+      [orderId],
+    );
+  } else if (to === "CANCELLED") {
+    await client.query(
+      `UPDATE deliveries SET status = 'cancelled'
+        WHERE order_id = $1 AND status IN ('assigned', 'picked_up')`,
+      [orderId],
+    );
+  }
+}
+
 /** Anyone with a stake in the order; an idempotent re-post is theirs to make. */
 function isParticipant(context: TransitionActor): boolean {
   return (
@@ -176,6 +212,7 @@ async function applyStatusChange(
        VALUES ($1, $2, $3, $4)`,
       [orderId, from, to, actor.userId],
     );
+    await applyDeliveryChange(client, orderId, to);
 
     await client.query("COMMIT");
     return { order: serializeOrder(updated.rows[0], items), changed: true };

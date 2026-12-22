@@ -118,6 +118,73 @@ async function assignRider(orderId: string, assignedRiderId: string): Promise<vo
   await app.db.query("UPDATE orders SET rider_id = $2 WHERE id = $1", [orderId, assignedRiderId]);
 }
 
+/** A fresh rider with its own token, so a test never shares capacity. */
+async function insertRider(capacity: number): Promise<{ riderId: string; token: string }> {
+  const userId = await insertUser("rider");
+  const res = await app.db.query<{ id: string }>(
+    "INSERT INTO riders (user_id, capacity) VALUES ($1, $2) RETURNING id",
+    [userId, capacity],
+  );
+  return { riderId: res.rows[0].id, token: signToken(app, userId, "rider") };
+}
+
+/** The delivery row accept would have created, inserted directly. */
+async function insertDelivery(
+  orderId: string,
+  deliveryRiderId: string,
+  status = "assigned",
+): Promise<void> {
+  await app.db.query(
+    "INSERT INTO deliveries (order_id, rider_id, status) VALUES ($1, $2, $3)",
+    [orderId, deliveryRiderId, status],
+  );
+}
+
+async function deliveryFor(orderId: string): Promise<{
+  status: string;
+  picked_up_at: Date | null;
+  delivered_at: Date | null;
+}> {
+  const res = await app.db.query<{
+    status: string;
+    picked_up_at: Date | null;
+    delivered_at: Date | null;
+  }>("SELECT status, picked_up_at, delivered_at FROM deliveries WHERE order_id = $1", [orderId]);
+  return res.rows[0];
+}
+
+/** The accept service's capacity count: a rider's assigned + picked-up deliveries. */
+async function activeDeliveryCount(deliveryRiderId: string): Promise<number> {
+  const res = await app.db.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM deliveries
+      WHERE rider_id = $1 AND status IN ('assigned', 'picked_up')`,
+    [deliveryRiderId],
+  );
+  return res.rows[0].n;
+}
+
+/** A pending offer, 30 s from now. */
+async function insertOffer(offerRiderId: string, orderId: string): Promise<string> {
+  const res = await app.db.query<{ id: string }>(
+    `INSERT INTO offers (order_id, rider_id, status, expires_at)
+     VALUES ($1, $2, 'pending', now() + interval '30 seconds') RETURNING id`,
+    [orderId, offerRiderId],
+  );
+  return res.rows[0].id;
+}
+
+function acceptOffer(
+  acceptRiderId: string,
+  offerId: string,
+  token: string,
+): Promise<InjectResponse> {
+  return app.inject({
+    method: "POST",
+    url: `/api/riders/${acceptRiderId}/offers/${offerId}/accept`,
+    headers: { authorization: `Bearer ${token}` },
+  });
+}
+
 async function orderStatus(orderId: string): Promise<string> {
   const res = await app.db.query<{ status: string }>(
     "SELECT status FROM orders WHERE id = $1",
@@ -306,6 +373,76 @@ describe("POST /api/orders/:id/status", () => {
     expect((await setStatus(orderId, "CANCELLED", riderToken)).statusCode).toBe(403);
     expect((await setStatus(orderId, "CANCELLED", restaurantToken)).statusCode).toBe(403);
     expect((await setStatus(orderId, "CANCELLED", adminToken)).statusCode).toBe(200);
+  });
+
+  it("marks the delivery delivered and frees the rider's capacity", async () => {
+    const orderId = await createOrder();
+    await setStatus(orderId, "ACCEPTED", restaurantToken);
+    await setStatus(orderId, "READY", restaurantToken);
+    await assignRider(orderId, riderId);
+    await insertDelivery(orderId, riderId);
+
+    expect((await setStatus(orderId, "PICKED_UP", riderToken)).statusCode).toBe(200);
+    expect((await setStatus(orderId, "DELIVERED", riderToken)).statusCode).toBe(200);
+
+    const delivery = await deliveryFor(orderId);
+    expect(delivery.status).toBe("delivered");
+    expect(delivery.delivered_at).not.toBeNull();
+    expect(await activeDeliveryCount(riderId)).toBe(0);
+  });
+
+  it("lets a capacity-1 rider accept a new offer after delivering", async () => {
+    const capacityRider = await insertRider(1);
+
+    const first = await createOrder();
+    await setStatus(first, "ACCEPTED", restaurantToken);
+    await setStatus(first, "READY", restaurantToken);
+    const firstOffer = await insertOffer(capacityRider.riderId, first);
+    const firstAccepted = await acceptOffer(capacityRider.riderId, firstOffer, capacityRider.token);
+    expect(firstAccepted.statusCode).toBe(200);
+
+    expect((await setStatus(first, "PICKED_UP", capacityRider.token)).statusCode).toBe(200);
+    expect((await setStatus(first, "DELIVERED", capacityRider.token)).statusCode).toBe(200);
+    expect(await activeDeliveryCount(capacityRider.riderId)).toBe(0);
+
+    const second = await createOrder();
+    await setStatus(second, "ACCEPTED", restaurantToken);
+    await setStatus(second, "READY", restaurantToken);
+    const secondOffer = await insertOffer(capacityRider.riderId, second);
+    const accepted = await acceptOffer(capacityRider.riderId, secondOffer, capacityRider.token);
+    expect(accepted.statusCode).toBe(200);
+    expect(accepted.json().order_id).toBe(second);
+  });
+
+  it("marks the delivery cancelled when an assigned order is cancelled", async () => {
+    const orderId = await createOrder();
+    await setStatus(orderId, "ACCEPTED", restaurantToken);
+    await setStatus(orderId, "READY", restaurantToken);
+    await assignRider(orderId, riderId);
+    await insertDelivery(orderId, riderId);
+
+    expect((await setStatus(orderId, "CANCELLED", adminToken)).statusCode).toBe(200);
+    expect((await deliveryFor(orderId)).status).toBe("cancelled");
+    expect(await activeDeliveryCount(riderId)).toBe(0);
+  });
+
+  it("does not touch the delivery on a no-op re-post", async () => {
+    const orderId = await createOrder();
+    await setStatus(orderId, "ACCEPTED", restaurantToken);
+    await setStatus(orderId, "READY", restaurantToken);
+    await assignRider(orderId, riderId);
+    await insertDelivery(orderId, riderId);
+    await setStatus(orderId, "PICKED_UP", riderToken);
+
+    const before = await deliveryFor(orderId);
+    expect(before.status).toBe("picked_up");
+    expect(before.picked_up_at).not.toBeNull();
+
+    expect((await setStatus(orderId, "PICKED_UP", riderToken)).statusCode).toBe(200);
+
+    const after = await deliveryFor(orderId);
+    expect(after.status).toBe("picked_up");
+    expect(after.picked_up_at).toEqual(before.picked_up_at);
   });
 
   it("returns 404 for an unknown order", async () => {
