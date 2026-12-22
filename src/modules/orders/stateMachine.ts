@@ -1,4 +1,5 @@
 import type { Role } from "../../auth/guards.js";
+import { AppError } from "../../errors.js";
 
 /**
  * The order state machine: the legal status vocabulary and the role-aware
@@ -109,13 +110,16 @@ export function canTransition(
 export type PaymentGateOrder = { payment_status: string };
 
 /**
- * Payment gate seam.
+ * Payment gate for status transitions.
  *
- * No-op in Task 7: accepting an order does not yet require payment. Task 19
- * makes `ACCEPTED` require `payment_status = 'paid'` by throwing
- * `AppError("PAYMENT_REQUIRED", 402)` here. Kept in this module so Task 19
- * only touches the state machine, not the service.
+ * Accepting an order (PLACED -> ACCEPTED) requires `payment_status = 'paid'`;
+ * anything else is `402 PAYMENT_REQUIRED` (R20). Dispatch has its own paid
+ * check, so this gate only covers the state machine.
  */
-export function assertPaymentAllows(_order: PaymentGateOrder, _toStatus: OrderStatus): void {
-  // Intentionally empty: see the comment above.
+export function assertPaymentAllows(order: PaymentGateOrder, toStatus: OrderStatus): void {
+  if (toStatus === "ACCEPTED" && order.payment_status !== "paid") {
+    throw new AppError("PAYMENT_REQUIRED", 402, "Payment is required before accepting the order", {
+      payment_status: order.payment_status,
+    });
+  }
 }

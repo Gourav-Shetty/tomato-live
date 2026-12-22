@@ -128,11 +128,13 @@ describe("verifySignature", () => {
 describe("POST /api/payments/webhook", () => {
   const nowSec = () => Math.floor(Date.now() / 1000);
 
-  it("acknowledges a validly signed webhook", async () => {
+  it("accepts a validly signed webhook and reports the unknown order", async () => {
     const app = await buildApp(loadConfig({ WEBHOOK_SECRET: SECRET }));
     try {
       // Deliberately not compact JSON: the signature covers these exact bytes,
-      // so a 200 proves the parser handed us the raw body, not a re-encoding.
+      // so reaching the order lookup proves the parser handed us the raw body,
+      // not a re-encoding. A non-UUID order id can never exist, so the answer
+      // is 404 NOT_FOUND (not a signature or parse error).
       const raw = Buffer.from(
         '{ "id": "evt_1", "type": "payment.succeeded", "data": { "order_id": "o1", "amount": 100 } }',
       );
@@ -142,8 +144,8 @@ describe("POST /api/payments/webhook", () => {
         headers: { "content-type": "application/json", "x-signature": sign(SECRET, nowSec(), raw) },
         payload: raw,
       });
-      expect(res.statusCode).toBe(200);
-      expect(res.json()).toEqual({ received: true });
+      expect(res.statusCode).toBe(404);
+      expect(res.json()).toMatchObject({ error: { code: "NOT_FOUND" } });
     } finally {
       await app.close();
     }

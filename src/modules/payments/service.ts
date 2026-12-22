@@ -1,5 +1,9 @@
+import { createHash } from "node:crypto";
 import type { Pool } from "pg";
+import type { Redis } from "ioredis";
 import { AppError } from "../../errors.js";
+import { publishOrderEvent } from "../tracking/pubsub.js";
+import { verifySignature } from "./signature.js";
 
 /** Payment event delivered by the provider webhook. */
 export type PaymentWebhookEvent = {
@@ -18,12 +22,42 @@ export type PaymentWebhookEvent = {
 /** External resources processing needs; supplied by the route. */
 export type ProcessWebhookDeps = {
   db: Pool;
+  /** Shared HMAC secret from configuration; never logged. */
+  webhookSecret: string;
+  /** Redis for the post-commit `order_paid` notification; skipped without it. */
+  redis?: Redis;
+  /** Current time in seconds, injected so the replay window is testable. */
+  nowSec?: number;
+  /** Receives post-commit publish failures; they never fail the request. */
+  onError?: (error: unknown) => void;
 };
 
-export type ProcessWebhookResult = { received: true };
+/** Ack body the provider sees; errors use the contract error envelope instead. */
+export type ProcessWebhookBody = { received?: true; duplicate?: true; ignored?: true };
+
+export type ProcessWebhookResult = { status: number; body: ProcessWebhookBody };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Whether the provider's `amount` corresponds to the order total.
+ *
+ * The brief does not pin the provider's unit, so all three readings are
+ * accepted (R14): paise (`total_cents`), rupees (`total_cents / 100`), or any
+ * value that rounds to the total when converted to paise. Anything else is a
+ * mismatch and must not mark the order paid.
+ */
+export function amountMatches(order: { total_cents: number }, amount: number): boolean {
+  return (
+    amount === order.total_cents ||
+    amount === order.total_cents / 100 ||
+    Math.round(amount * 100) === order.total_cents
+  );
 }
 
 /**
@@ -59,17 +93,140 @@ export function parseWebhookEvent(rawBody: Buffer): PaymentWebhookEvent {
   };
 }
 
+/** What one transaction did: a new payment effect, or an already-seen event. */
+type ApplyOutcome = "processed" | "duplicate";
+
 /**
- * Seam for Task 19: idempotent webhook processing (record the event, insert
- * the payment row, mark the order paid). Task 18 only proves the request is
- * authentic; a verified event is acknowledged with no side effects yet.
+ * The idempotent payment effect, in one transaction.
  *
- * `signatureTimestamp` is the verified `t` value, kept for `webhook_events`.
+ * The `webhook_events` unique index is the idempotency guard: a replay's
+ * `ON CONFLICT DO NOTHING` inserts nothing and returns `duplicate` without
+ * touching payments or the order. Order lookup and amount check run inside
+ * the same transaction, so a rejected event rolls back its event row and a
+ * corrected retry with the same provider event id can still succeed.
+ */
+async function applyPaymentSucceeded(
+  deps: ProcessWebhookDeps,
+  event: PaymentWebhookEvent,
+  signatureTimestamp: number,
+  rawBody: Buffer,
+): Promise<ApplyOutcome> {
+  const client = await deps.db.connect();
+  try {
+    await client.query("BEGIN");
+
+    const inserted = await client.query(
+      `INSERT INTO webhook_events (provider_event_id, signature_t, payload_hash)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (provider_event_id) DO NOTHING`,
+      [
+        event.id,
+        signatureTimestamp,
+        createHash("sha256").update(rawBody).digest("hex"),
+      ],
+    );
+    if (inserted.rowCount === 0) {
+      await client.query("COMMIT");
+      return "duplicate";
+    }
+
+    const orderId = event.data.order_id;
+    // A non-UUID can never be an order id; answering NOT_FOUND keeps the
+    // Postgres uuid column from turning it into a 500.
+    const order = UUID_PATTERN.test(orderId)
+      ? await client.query<{ total_cents: number; payment_status: string }>(
+          "SELECT total_cents, payment_status FROM orders WHERE id = $1 FOR UPDATE",
+          [orderId],
+        )
+      : null;
+    if (!order || order.rowCount === 0) {
+      throw new AppError("NOT_FOUND", 404, "Order not found", { order_id: orderId });
+    }
+
+    const { total_cents } = order.rows[0];
+    if (!amountMatches({ total_cents }, event.data.amount)) {
+      throw new AppError("CONFLICT", 400, "Payment amount does not match the order total", {
+        order_id: orderId,
+        expected_cents: total_cents,
+        received: event.data.amount,
+      });
+    }
+
+    await client.query(
+      `INSERT INTO payments (order_id, provider_event_id, amount_cents, status, raw_payload)
+       VALUES ($1, $2, $3, 'paid', $4)`,
+      [orderId, event.id, total_cents, JSON.stringify(event)],
+    );
+    // Guarded update: a different event id for an already-paid order records
+    // the payment but changes nothing else.
+    await client.query(
+      `UPDATE orders
+          SET payment_status = 'paid', updated_at = now()
+        WHERE id = $1 AND payment_status != 'paid'`,
+      [orderId],
+    );
+
+    await client.query("COMMIT");
+    return "processed";
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Verify, parse and process one webhook delivery.
+ *
+ * Only `payment.succeeded` has an effect; every other type is acknowledged
+ * and ignored. The route maps thrown `AppError`s to the contract envelope:
+ * 400 INVALID_SIGNATURE / STALE_TIMESTAMP / CONFLICT, 404 NOT_FOUND.
  */
 export async function processWebhook(
-  _deps: ProcessWebhookDeps,
-  _event: PaymentWebhookEvent,
-  _signatureTimestamp: number,
+  deps: ProcessWebhookDeps,
+  rawBody: Buffer,
+  signatureHeader: string | undefined,
 ): Promise<ProcessWebhookResult> {
-  return { received: true };
+  const verified = verifySignature({
+    secret: deps.webhookSecret,
+    header: signatureHeader,
+    rawBody,
+    nowSec: deps.nowSec ?? Math.floor(Date.now() / 1000),
+  });
+  if (!verified.ok) {
+    throw new AppError(
+      verified.code,
+      400,
+      verified.code === "STALE_TIMESTAMP"
+        ? "Webhook timestamp is outside the replay window"
+        : "Invalid webhook signature",
+    );
+  }
+
+  // Only after verification: never JSON.parse attacker-controlled bytes.
+  const event = parseWebhookEvent(rawBody);
+  if (event.type !== "payment.succeeded") {
+    return { status: 200, body: { ignored: true } };
+  }
+
+  const outcome = await applyPaymentSucceeded(deps, event, verified.timestamp, rawBody);
+  if (outcome === "duplicate") {
+    return { status: 200, body: { received: true, duplicate: true } };
+  }
+
+  // Committed: notify the tracking stream. A lost notification (or no Redis
+  // in a unit context) never changes the response; the payment is durable.
+  if (deps.redis) {
+    await publishOrderEvent(
+      deps.redis,
+      event.data.order_id,
+      {
+        type: "order_paid",
+        data: { order_id: event.data.order_id, payment_status: "paid" },
+      },
+      deps.onError,
+    );
+  }
+  return { status: 200, body: { received: true } };
 }

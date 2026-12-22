@@ -319,9 +319,15 @@ describe("live updates on rider ping", () => {
   });
 });
 
+/** Acceptance is payment-gated; these tests are about the published events. */
+async function payOrder(orderId: string): Promise<void> {
+  await app.db.query("UPDATE orders SET payment_status = 'paid' WHERE id = $1", [orderId]);
+}
+
 describe("status events", () => {
   it("publishes the committed status change and skips a no-op re-post", async () => {
     const orderId = await insertOrder("PLACED", false);
+    await payOrder(orderId);
     const { messages, close } = await subscribeTo(orderId);
     try {
       const accepted = await app.inject({
@@ -354,6 +360,7 @@ describe("status events", () => {
 
   it("still returns the order when publishing fails", async () => {
     const orderId = await insertOrder("PLACED", false);
+    await payOrder(orderId);
     const errors: unknown[] = [];
     const brokenRedis = {
       pipeline() {

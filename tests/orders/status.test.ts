@@ -79,7 +79,13 @@ async function insertUser(role: Role): Promise<string> {
   return id;
 }
 
-/** Place an order through the API and return its id. */
+/**
+ * Place an order through the API and return its id.
+ *
+ * Acceptance is payment-gated (Task 19); this suite is about the transition
+ * table, so every order starts paid. The gate itself is covered by
+ * `tests/payments/process.test.ts`.
+ */
 async function createOrder(): Promise<string> {
   const res = await app.inject({
     method: "POST",
@@ -88,7 +94,9 @@ async function createOrder(): Promise<string> {
     headers: { authorization: `Bearer ${customerToken}` },
   });
   expect(res.statusCode).toBe(200);
-  return res.json().id;
+  const id: string = res.json().id;
+  await app.db.query("UPDATE orders SET payment_status = 'paid' WHERE id = $1", [id]);
+  return id;
 }
 
 /** POST /api/orders/:id/status as the holder of `token`. */

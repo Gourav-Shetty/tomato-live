@@ -1,7 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { AppError } from "../../errors.js";
-import { verifySignature } from "./signature.js";
-import { parseWebhookEvent, processWebhook } from "./service.js";
+import { processWebhook } from "./service.js";
 
 export type PaymentRoutesOptions = {
   /** Shared HMAC secret from configuration; never logged. */
@@ -14,7 +13,8 @@ export type PaymentRoutesOptions = {
  * The webhook is the only route in the API that needs the exact request
  * bytes, so the raw-body content type parser is registered inside this
  * plugin scope: Fastify's encapsulation keeps the default JSON parser
- * everywhere else.
+ * everywhere else. Verification and processing live in the service; this
+ * route only forwards the raw bytes and the signature header.
  */
 export async function paymentRoutes(app: FastifyInstance, opts: PaymentRoutesOptions): Promise<void> {
   app.addContentTypeParser("application/json", { parseAs: "buffer" }, (_request, body, done) => {
@@ -39,26 +39,17 @@ export async function paymentRoutes(app: FastifyInstance, opts: PaymentRoutesOpt
       }
 
       const header = request.headers["x-signature"];
-      const result = verifySignature({
-        secret: opts.webhookSecret,
-        header: typeof header === "string" ? header : undefined,
+      const result = await processWebhook(
+        {
+          db: app.db,
+          redis: app.redis,
+          webhookSecret: opts.webhookSecret,
+          onError: (error) => request.log.error({ err: error }, "payment event publish failed"),
+        },
         rawBody,
-        nowSec: Math.floor(Date.now() / 1000),
-      });
-      if (!result.ok) {
-        throw new AppError(
-          result.code,
-          400,
-          result.code === "STALE_TIMESTAMP"
-            ? "Webhook timestamp is outside the replay window"
-            : "Invalid webhook signature",
-        );
-      }
-
-      // Only after verification: never JSON.parse attacker-controlled bytes.
-      const event = parseWebhookEvent(rawBody);
-      const ack = await processWebhook({ db: app.db }, event, result.timestamp);
-      return reply.code(200).send(ack);
+        typeof header === "string" ? header : undefined,
+      );
+      return reply.code(result.status).send(result.body);
     },
   );
 }
