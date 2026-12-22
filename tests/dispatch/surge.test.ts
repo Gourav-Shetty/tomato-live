@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Queue } from "bullmq";
 import type { Redis } from "ioredis";
 import type { Pool } from "pg";
@@ -369,6 +369,35 @@ describe("order JSON and demand", () => {
 });
 
 describe("dispatch ranking", () => {
+  /** Cache reads during one dispatch: one per distinct cell when memoized. */
+  async function surgeCacheReads<T>(run: () => Promise<T>): Promise<{ result: T; reads: number }> {
+    const get = vi.spyOn(redis, "get");
+    try {
+      const result = await run();
+      const reads = get.mock.calls.filter(([key]) =>
+        String(key).startsWith("surge:cache:"),
+      ).length;
+      return { result, reads };
+    } finally {
+      get.mockRestore();
+    }
+  }
+
+  it("computes surge once per cell for several candidates in the same cell", async () => {
+    // Three riders, all inside cell 12.97:77.59.
+    await makeRider({ lat: 12.9701, lng: 77.5901 });
+    await makeRider({ lat: 12.972, lng: 77.592 });
+    await makeRider({ lat: 12.974, lng: 77.594 });
+    await seed(POINT, 1, 5);
+
+    const order = await makeOrder();
+    const { result, reads } = await surgeCacheReads(() => dispatchOrder(deps, order));
+
+    expect(result).toBe("offered");
+    // Memoized by cell: three candidates, one surge computation.
+    expect(reads).toBe(1);
+  });
+
   it("offers a farther rider when distance/surge ranks it better", async () => {
     // ~400 m from the restaurant, in an oversupplied cell: surge clamps to 1.
     const near = await makeRider({ lat: 12.9736, lng: 77.59 });
@@ -378,8 +407,11 @@ describe("dispatch ranking", () => {
     await seed({ lat: 12.9765, lng: 77.59 }, 10, 2);
 
     const order = await makeOrder();
-    expect(await dispatchOrder(deps, order)).toBe("offered");
+    const { result, reads } = await surgeCacheReads(() => dispatchOrder(deps, order));
 
+    expect(result).toBe("offered");
+    // Two distinct cells: each is computed once, and the rank still reorders.
+    expect(reads).toBe(2);
     // Plain distance would pick `near`; distance/surge picks `surged`.
     expect(await pendingOfferRider(order)).toBe(surged);
     expect(surged).not.toBe(near);

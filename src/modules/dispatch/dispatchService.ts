@@ -5,7 +5,7 @@ import type { Pool, PoolClient } from "pg";
 import { onlineKey, RIDERS_GEO_KEY } from "../riders/presence.js";
 import { haversineMeters, type LatLng } from "../tracking/eta.js";
 import { publishEvent } from "../tracking/pubsub.js";
-import { computeSurge, rankCandidates } from "./surge.js";
+import { cellKey, computeSurge, rankCandidates } from "./surge.js";
 import {
   DISPATCH_JOB_NAME,
   dispatchRetryJobId,
@@ -260,19 +260,37 @@ async function pickRider(
   // candidate's distance from the restaurant and the cell whose surge ranks it.
   const positions = await redis.geopos(RIDERS_GEO_KEY, ...eligible);
   const now = new Date();
-  const ranked: Array<{ riderId: string; distanceMeters: number; surge: number }> = [];
+  const located: Array<{ riderId: string; point: LatLng }> = [];
   for (let index = 0; index < eligible.length; index += 1) {
     const geo = positions[index];
     if (geo === null || geo === undefined) continue;
     // GEO coordinates come back as [longitude, latitude] strings.
     const point = { lat: Number(geo[1]), lng: Number(geo[0]) };
     if (!Number.isFinite(point.lat) || !Number.isFinite(point.lng)) continue;
-    ranked.push({
-      riderId: eligible[index],
-      distanceMeters: haversineMeters(restaurant, point),
-      surge: await computeSurge({ redis }, point, now),
-    });
+    located.push({ riderId: eligible[index], point });
   }
+
+  // This runs while planDispatch holds the order row lock, so it must not be a
+  // sequential storm of Redis round trips: memoize by cell, one computation
+  // per distinct cell, and resolve all cells concurrently.
+  const cells = new Map<string, LatLng>();
+  for (const { point } of located) {
+    const key = cellKey(point);
+    if (!cells.has(key)) cells.set(key, point);
+  }
+  const surgeByCell = new Map(
+    await Promise.all(
+      [...cells].map(
+        async ([key, cell]) => [key, await computeSurge({ redis }, cell, now)] as const,
+      ),
+    ),
+  );
+
+  const ranked = located.map(({ riderId, point }) => ({
+    riderId,
+    distanceMeters: haversineMeters(restaurant, point),
+    surge: surgeByCell.get(cellKey(point)) ?? 1,
+  }));
   return rankCandidates(ranked)[0]?.riderId ?? null;
 }
 
