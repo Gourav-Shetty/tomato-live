@@ -8,6 +8,7 @@ import { createPool } from "./db/pool.js";
 import { createRedis, closeRedis } from "./redis/client.js";
 import { authenticate } from "./auth/guards.js";
 import type { OfferTimeoutJobData } from "./modules/dispatch/queue.js";
+import { adminRoutes } from "./modules/admin/routes.js";
 import { authRoutes } from "./modules/auth/routes.js";
 import { evalRoutes } from "./modules/eval/routes.js";
 import { orderRoutes } from "./modules/orders/routes.js";
@@ -71,6 +72,7 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
     prefix: "/api/payments",
     webhookSecret: config.webhookSecret,
   });
+  await app.register(adminRoutes, { prefix: "/api/ops" });
   if (config.evalMode) {
     await app.register(evalRoutes, { prefix: "/api/eval" });
   }
