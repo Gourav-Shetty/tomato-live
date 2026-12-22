@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Queue } from "bullmq";
 import type { Redis } from "ioredis";
 import type { Pool } from "pg";
@@ -12,7 +12,13 @@ import {
   type DispatchJobData,
   type OfferTimeoutJobData,
 } from "../../src/modules/dispatch/queue.js";
-import { estimateEtaSeconds, BATCH_STOP_PENALTY_SEC } from "../../src/modules/tracking/eta.js";
+import { publishLiveTracking } from "../../src/modules/riders/locationService.js";
+import {
+  BATCH_STOP_PENALTY_SEC,
+  estimateEtaSeconds,
+  HANDOFF_BUFFER_SEC,
+  haversineMeters,
+} from "../../src/modules/tracking/eta.js";
 import type { OrderRow } from "../../src/modules/orders/serializer.js";
 import {
   closeTestStores,
@@ -121,7 +127,7 @@ async function addActiveDelivery(
     batchGroupId?: string;
     status?: string;
   } = {},
-): Promise<string> {
+): Promise<{ orderId: string; deliveryId: string }> {
   const orderId = await makeOrder({
     status: "PICKED_UP",
     riderId,
@@ -133,7 +139,7 @@ async function addActiveDelivery(
      VALUES ($1, $2, $3, $4) RETURNING id`,
     [orderId, riderId, opts.status ?? "assigned", opts.batchGroupId ?? null],
   );
-  return res.rows[0].id;
+  return { orderId, deliveryId: res.rows[0].id };
 }
 
 type OfferRow = { id: string; rider_id: string; status: string };
@@ -238,6 +244,44 @@ describe("batched dispatch", () => {
     expect(estimateEtaSeconds({ order, rider, restaurant, customer, now, batchStops: 2 })).toBe(
       base! + 2 * BATCH_STOP_PENALTY_SEC,
     );
+  });
+
+  it("published eta event includes the batch penalty for a batched rider", async () => {
+    const batchGroup = randomUUID();
+    const rider = await makeRider({ lat: 12.9805, lng: 77.6005, capacity: 2 });
+    const { orderId } = await addActiveDelivery(rider, {
+      deliveryLat: 12.981,
+      deliveryLng: 77.6,
+      batchGroupId: batchGroup,
+    });
+    await addActiveDelivery(rider, {
+      deliveryLat: 12.982,
+      deliveryLng: 77.601,
+      batchGroupId: batchGroup,
+    });
+
+    const subscriber = redis.duplicate();
+    const messages: Array<{ type: string; data: Record<string, unknown> }> = [];
+    subscriber.on("message", (_channel: string, raw: string) => {
+      messages.push(JSON.parse(raw) as { type: string; data: Record<string, unknown> });
+    });
+    await subscriber.subscribe(`order:${orderId}`);
+    try {
+      const riderPoint = { lat: 12.9805, lng: 77.6005 };
+      await publishLiveTracking({ db, redis }, rider, riderPoint, new Date());
+      await vi.waitFor(() => expect(messages.filter((m) => m.type === "eta")).toHaveLength(1));
+
+      const eta = messages.find((message) => message.type === "eta");
+      // Computed independently: 5 m/s to the customer, handoff buffer, and
+      // one extra stop for the second delivery in the batch.
+      const travelSec = haversineMeters(riderPoint, { lat: 12.981, lng: 77.6 }) / 5;
+      expect(eta?.data.eta_seconds).toBe(
+        Math.round(travelSec + HANDOFF_BUFFER_SEC) + BATCH_STOP_PENALTY_SEC,
+      );
+    } finally {
+      await subscriber.unsubscribe();
+      await subscriber.quit();
+    }
   });
 
   it("sets one batch_group_id on both deliveries when a batched order is accepted", async () => {

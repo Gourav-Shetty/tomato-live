@@ -92,8 +92,13 @@ export type LiveTrackingDeps = {
   onError?: (error: unknown) => void;
 };
 
-/** An active order row plus the restaurant coordinates the ETA needs. */
-type TrackedOrderRow = OrderRow & { restaurant_lat: number; restaurant_lng: number };
+/** An active order row plus the restaurant coordinates and batch size the ETA needs. */
+type TrackedOrderRow = OrderRow & {
+  restaurant_lat: number;
+  restaurant_lng: number;
+  /** Active deliveries sharing this order's batch group (1 when unbatched). */
+  batch_size: number;
+};
 
 /**
  * Publish `rider_location` and `eta` to every active order channel of a rider
@@ -113,7 +118,8 @@ export async function publishLiveTracking(
   const active = await deps.db.query<TrackedOrderRow>(
     `SELECT o.id, o.customer_id, o.restaurant_id, o.status, o.total_cents,
             o.delivery_lat, o.delivery_lng, o.rider_id, o.created_at,
-            r.lat AS restaurant_lat, r.lng AS restaurant_lng
+            r.lat AS restaurant_lat, r.lng AS restaurant_lng,
+            count(*) OVER (PARTITION BY d.batch_group_id)::int AS batch_size
        FROM deliveries d
        JOIN orders o ON o.id = d.order_id
        JOIN restaurants r ON r.id = o.restaurant_id
@@ -141,7 +147,9 @@ export async function publishLiveTracking(
       row.delivery_lat !== null && row.delivery_lng !== null
         ? { lat: row.delivery_lat, lng: row.delivery_lng }
         : restaurant;
-    const eta = estimateEtaSeconds({ order: row, rider, restaurant, customer, now });
+    // Every extra delivery in the same batch is one more stop to make.
+    const batchStops = Math.max(0, row.batch_size - 1);
+    const eta = estimateEtaSeconds({ order: row, rider, restaurant, customer, now, batchStops });
 
     await publishOrderEvent(
       deps.redis,

@@ -200,10 +200,13 @@ async function acceptInTransaction(
     };
   }
 
-  // Batch bookkeeping, decided under the rider lock so concurrent accepts for
-  // one rider cannot create two groups: a second active delivery joins (or
-  // starts) the rider's batch group. A rider with nothing active stays
-  // ungrouped. This never gates the accept: capacity was already checked.
+  // Batch bookkeeping, deliberately here and not in dispatch: dispatch only
+  // creates an offer, so the second delivery row exists only after this
+  // accept, and only now can both deliveries share a group. It runs under the
+  // rider lock, so concurrent accepts for one rider cannot create two groups:
+  // a second active delivery joins (or starts) the rider's batch group. A
+  // rider with nothing active stays ungrouped. This never gates the accept:
+  // capacity was already checked.
   let batchGroupId: string | null = null;
   if (active.rows[0].active > 0) {
     const existing = await client.query<{ batch_group_id: string | null }>(
