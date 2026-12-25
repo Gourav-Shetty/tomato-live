@@ -8,7 +8,7 @@ import type { Config } from "./config.js";
 import { createPool } from "./db/pool.js";
 import { createRedis, closeRedis } from "./redis/client.js";
 import { authenticate } from "./auth/guards.js";
-import type { OfferTimeoutJobData } from "./modules/dispatch/queue.js";
+import type { DispatchJobData, OfferTimeoutJobData } from "./modules/dispatch/queue.js";
 import { adminRoutes } from "./modules/admin/routes.js";
 import { authRoutes } from "./modules/auth/routes.js";
 import { evalRoutes } from "./modules/eval/routes.js";
@@ -23,6 +23,8 @@ import { AppError, errorHandler, notFoundHandler, registerOpenApi } from "./erro
 export type AppDeps = {
   /** Queue carrying offer-timeout jobs; accept removes the accepted offer's job. */
   offerTimeoutQueue?: Queue<OfferTimeoutJobData>;
+  /** Queue carrying dispatch jobs; the ops agent re-enqueues stalled orders here. */
+  dispatchQueue?: Queue<DispatchJobData>;
 };
 
 declare module "fastify" {
@@ -33,6 +35,8 @@ declare module "fastify" {
     redis: Redis;
     /** Validated runtime configuration for this app instance. */
     config: Config;
+    /** Dispatch queue when the server supplied one (ops agent re-dispatch). */
+    dispatchQueue?: Queue<DispatchJobData>;
   }
 }
 
@@ -48,6 +52,7 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
   const db = createPool(config.databaseUrl);
   app.decorate("db", db);
   app.decorate("config", config);
+  if (deps.dispatchQueue !== undefined) app.decorate("dispatchQueue", deps.dispatchQueue);
   // Connecting is not awaited: an unreachable Redis must not stop the app from
   // starting or answering health checks. Errors are logged, not thrown.
   const redis = createRedis(config.redisUrl, (error) => {

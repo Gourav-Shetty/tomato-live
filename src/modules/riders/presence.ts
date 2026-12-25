@@ -15,6 +15,14 @@ export function onlineKey(riderId: string): string {
   return `riders:online:${riderId}`;
 }
 
+/** Recent position samples for one rider (newest first, capped at 60). */
+export function riderTrackKey(riderId: string): string {
+  return `rider:track:${riderId}`;
+}
+
+/** How many recent position samples are kept per rider. */
+export const RIDER_TRACK_SAMPLES = 60;
+
 /**
  * Whether the rider pinged within the presence window. Presence lives in Redis
  * with a TTL, so an expired key means offline even if the rider is still in the

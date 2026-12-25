@@ -13,6 +13,8 @@ import {
   getApproval,
   rejectApproval,
 } from "../approvals/manager.js";
+import { diagnoseOrder } from "../ops/diagnose.js";
+import { runOpsAgent } from "../ops/agent.js";
 
 /**
  * Ops/admin routes, registered under `/api/ops`.
@@ -55,6 +57,15 @@ const decisionBodySchema = {
   type: "object",
   properties: {
     reason: { type: "string", maxLength: 500 },
+  },
+} as const;
+
+const agentBodySchema = {
+  type: "object",
+  required: ["question"],
+  properties: {
+    question: { type: "string", minLength: 1, maxLength: 2000 },
+    order_id: { type: "string", pattern: UUID_PATTERN },
   },
 } as const;
 
@@ -112,6 +123,46 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
         now: new Date(),
       });
     },
+  );
+
+  // --- Parallel diagnostics: seven read-only legs fanned out concurrently.
+
+  app.post<{ Body: { order_id: string } }>(
+    "/diagnose",
+    {
+      preHandler: [app.authenticate, requireRole("admin")],
+      schema: {
+        tags: ["ops"],
+        summary: "Parallel order diagnosis (order, rider, dispatch, payment, eta, load, ping age)",
+        body: classifyDelayBodySchema,
+      },
+    },
+    async (request) => diagnoseOrder({ db: app.db, redis: app.redis }, request.body.order_id),
+  );
+
+  // --- Grounded Ops & Triage Agent: read tools + guardrailed action tools.
+
+  app.post<{ Body: { question: string; order_id?: string } }>(
+    "/agent",
+    {
+      preHandler: [app.authenticate, requireRole("admin")],
+      schema: {
+        tags: ["ops"],
+        summary: "Ask the grounded ops agent (diagnose, timeline, telemetry, surge, guardrailed actions)",
+        body: agentBodySchema,
+      },
+    },
+    async (request) =>
+      runOpsAgent(
+        {
+          db: app.db,
+          redis: app.redis,
+          dispatchQueue: app.dispatchQueue,
+          onError: (error) => request.log.warn({ err: error }, "ops agent side effect failed"),
+        },
+        { userId: request.user.sub },
+        request.body,
+      ),
   );
 
   // --- HITL approvals: risky ops actions are proposed as tickets and executed

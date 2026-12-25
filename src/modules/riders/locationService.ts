@@ -17,8 +17,10 @@ import {
   GEO_MAX_LAT,
   onlineKey,
   PRESENCE_TTL_SEC,
+  RIDER_TRACK_SAMPLES,
   RIDERS_GEO_KEY,
   RIDERS_LAST_PING_KEY,
+  riderTrackKey,
 } from "./presence.js";
 
 /** Accepted body spellings of a location ping. */
@@ -84,7 +86,11 @@ export async function recordPing(
     .geoadd(RIDERS_GEO_KEY, lng, geoLat, riderId)
     .set(onlineKey(riderId), String(at), "EX", ttlSec)
     .zadd(RIDERS_LAST_PING_KEY, at, riderId)
-    .set(riderH3Key(riderId), cell);
+    .set(riderH3Key(riderId), cell)
+    // Recent position history for telemetry (stalled-rider detection).
+    .lpush(riderTrackKey(riderId), JSON.stringify({ lat, lng, at }))
+    .ltrim(riderTrackKey(riderId), 0, RIDER_TRACK_SAMPLES - 1)
+    .expire(riderTrackKey(riderId), 600);
   if (previousCell !== null && previousCell !== cell) {
     pipeline.zrem(h3RidersKey(previousCell), riderId);
   }

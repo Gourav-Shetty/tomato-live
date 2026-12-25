@@ -25,7 +25,7 @@ const config = loadConfig(process.env);
 // client), while the worker still uses the app's pool and Redis client.
 const dispatchQueue = createDispatchQueue(config.redisUrl);
 const offerTimeoutQueue = createOfferTimeoutQueue(config.redisUrl);
-const app = await buildApp(config, { offerTimeoutQueue });
+const app = await buildApp(config, { offerTimeoutQueue, dispatchQueue });
 
 // The sweeper reuses the app's Postgres pool and Redis client. Its timer is
 // unref'd, so it never keeps the process alive on its own.

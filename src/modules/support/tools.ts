@@ -47,7 +47,7 @@ export async function loadSupportOrder(
 ): Promise<SupportOrderRow | null> {
   const result = await db.query<SupportOrderRow>(
     `SELECT id, customer_id, restaurant_id, status, payment_status, total_cents,
-            delivery_lat, delivery_lng, rider_id, created_at, updated_at
+            delivery_lat, delivery_lng, rider_id, created_at, updated_at, promised_at
        FROM orders
       WHERE id = $1`,
     [orderId],
