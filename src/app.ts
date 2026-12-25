@@ -106,9 +106,10 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
   });
   await app.register(supportRoutes, { prefix: "/api/support" });
   await app.register(adminRoutes, { prefix: "/api/ops" });
-  if (config.evalMode) {
-    await app.register(evalRoutes, { prefix: "/api/eval" });
-  }
+  // Eval routes are always registered: `/actors` only exists in EVAL_MODE,
+  // and `/payments/simulate` refuses with 400 TEST_HOOK_DISABLED unless
+  // TEST_HOOKS is on (so the hook is explicit and impossible to use by accident).
+  await app.register(evalRoutes, { prefix: "/api/eval" });
 
   return app;
 }

@@ -242,3 +242,93 @@ export async function processWebhook(
   await notifyOutbox({ db: deps.db, redis: deps.redis, onError: deps.onError });
   return { status: 200, body: { received: true } };
 }
+
+/** What the guarded payment test hook needs. */
+export type SimulatePaymentDeps = {
+  db: Pool;
+  redis?: Redis;
+  /** Must be true (TEST_HOOKS); otherwise the hook refuses before touching a row. */
+  testHooks: boolean;
+  onError?: (error: unknown) => void;
+};
+
+/**
+ * Deterministic payment outcome for tests and the /ops chaos demo.
+ *
+ * Refused with 400 TEST_HOOK_DISABLED unless `TEST_HOOKS=true` (which the
+ * config refuses in production). `paid` reuses the real payment transaction
+ * with a synthetic, deterministic event id (`sim:<orderId>:paid`) so a replay
+ * is idempotent; `failed` records a failed payment row and marks the order
+ * `payment_status='failed'` (never downgrading an already-paid order).
+ */
+export async function simulatePaymentOutcome(
+  deps: SimulatePaymentDeps,
+  orderId: string,
+  outcome: "paid" | "failed",
+): Promise<{ order_id: string; payment_status: string }> {
+  if (!deps.testHooks) {
+    throw new AppError(
+      "TEST_HOOK_DISABLED",
+      400,
+      "simulatePaymentOutcome is a test hook and is disabled",
+    );
+  }
+  const order = UUID_PATTERN.test(orderId)
+    ? await deps.db.query<{ total_cents: number; payment_status: string }>(
+        "SELECT total_cents, payment_status FROM orders WHERE id = $1",
+        [orderId],
+      )
+    : null;
+  if (!order || order.rowCount === 0) {
+    throw new AppError("NOT_FOUND", 404, "Order not found", { order_id: orderId });
+  }
+  const row = order.rows[0];
+
+  if (outcome === "paid") {
+    const event: PaymentWebhookEvent = {
+      id: `sim:${orderId}:paid`,
+      type: "payment.succeeded",
+      data: { order_id: orderId, amount: row.total_cents },
+    };
+    const raw = Buffer.from(JSON.stringify(event));
+    const result = await applyPaymentSucceeded(
+      { db: deps.db, webhookSecret: "", redis: deps.redis, onError: deps.onError },
+      event,
+      Math.floor(Date.now() / 1000),
+      raw,
+    );
+    if (result === "processed") {
+      await notifyOutbox({ db: deps.db, redis: deps.redis, onError: deps.onError });
+    }
+    return { order_id: orderId, payment_status: "paid" };
+  }
+
+  // outcome === "failed": record a failed payment row and mark the order failed
+  // unless it is already paid (a settled payment never flips).
+  const client = await deps.db.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      `INSERT INTO payments (order_id, provider_event_id, amount_cents, status, raw_payload)
+       VALUES ($1, $2, $3, 'failed', $4::jsonb)
+       ON CONFLICT (provider_event_id) DO NOTHING`,
+      [orderId, `sim:${orderId}:failed`, row.total_cents, JSON.stringify({ simulated: true })],
+    );
+    await client.query(
+      `UPDATE orders SET payment_status = 'failed', updated_at = now()
+        WHERE id = $1 AND payment_status = 'pending'`,
+      [orderId],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+  const after = await deps.db.query<{ payment_status: string }>(
+    "SELECT payment_status FROM orders WHERE id = $1",
+    [orderId],
+  );
+  return { order_id: orderId, payment_status: after.rows[0]?.payment_status ?? "failed" };
+}

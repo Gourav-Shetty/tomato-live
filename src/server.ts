@@ -1,6 +1,7 @@
 import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { startOfflineSweeper } from "./modules/riders/offlineSweeper.js";
+import { startZombieSweeper } from "./modules/riders/zombieSweeper.js";
 import {
   createDispatchQueue,
   createOfferTimeoutQueue,
@@ -33,6 +34,19 @@ const stopOfflineSweeper = startOfflineSweeper({
   db: app.db,
   onError: (error) => app.log.error({ err: error }, "offline sweeper failed"),
 });
+
+// Zombie-rider dead-man switch: a rider whose 60 s heartbeat expired while
+// carrying an order is revoked pre-pickup (and re-dispatched) or flagged
+// at-risk post-pickup (incident + SSE warning + HITL force-cancel ticket).
+const stopZombieSweeper = startZombieSweeper(
+  {
+    db: app.db,
+    redis: app.redis,
+    dispatchQueue,
+    onError: (error) => app.log.error({ err: error }, "zombie sweeper failed"),
+  },
+  config.zombieSweepMs,
+);
 
 const dispatchWorker = createDispatchWorker({
   db: app.db,
@@ -118,6 +132,7 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   stopOfflineSweeper();
+  stopZombieSweeper();
   app.log.info({ signal }, "shutting down");
 
   try {
@@ -140,6 +155,7 @@ try {
 } catch (err) {
   app.log.error(err);
   stopOfflineSweeper();
+  stopZombieSweeper();
   await stopDispatch().catch(() => undefined);
   process.exit(1);
 }

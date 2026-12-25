@@ -6,7 +6,7 @@ CREATE TABLE approvals (
   id                text PRIMARY KEY,
   action            text NOT NULL,
   order_id          uuid NOT NULL REFERENCES orders(id) ON DELETE RESTRICT,
-  proposed_by       uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  proposed_by       uuid REFERENCES users(id) ON DELETE RESTRICT,
   status            text NOT NULL DEFAULT 'pending',
   before_state      jsonb NOT NULL,
   after_state       jsonb NOT NULL,

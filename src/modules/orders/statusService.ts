@@ -18,7 +18,8 @@ import {
   type OrderStatus,
   type TransitionActor,
 } from "./stateMachine.js";
-import { appendTimelineEvent, type TimelineKind } from "./timeline.js";
+import { appendTimelineEvent, appendTimelineStandalone, type TimelineKind } from "./timeline.js";
+import { recordDeliveryProof } from "./proof.js";
 
 /**
  * Applies a status change to an order: lock, authorize, gate, record, update.
@@ -42,6 +43,10 @@ export type StatusDeps = {
   jitEnabled?: boolean;
   /** Optional OSRM config for the JIT hold's first-mile estimate. */
   osrm?: OsrmConfig;
+  /** Geo-fenced proof of delivery: reject a far DELIVERED when true. */
+  deliveryGeoEnforce?: boolean;
+  /** Geo-fenced proof of delivery: allowed distance from the drop-off (m). */
+  deliveryGeoRadiusM?: number;
   /** Receives post-commit publish failures; they never fail the request. */
   onError?: (error: unknown) => void;
 };
@@ -209,6 +214,7 @@ async function applyStatusChange(
   orderId: string,
   to: OrderStatus,
   actor: StatusActor,
+  geoOverride = false,
 ): Promise<StatusChange> {
   const client = await deps.db.connect();
   try {
@@ -267,6 +273,35 @@ async function applyStatusChange(
       [orderId, from, to, actor.userId],
     );
     await applyDeliveryChange(client, orderId, to);
+
+    // Geo-fenced proof of delivery: record where the rider was when the order
+    // was marked DELIVERED, in the same transaction as the status change.
+    // With enforcement on, a mismatch rejects the transition (rollback) unless
+    // the caller passed an explicit override.
+    if (to === "DELIVERED" && order.rider_id !== null) {
+      const radiusM = deps.deliveryGeoRadiusM ?? 200;
+      const proof = await recordDeliveryProof(client, deps.redis, {
+        orderId,
+        riderId: order.rider_id,
+        deliveryLat: order.delivery_lat,
+        deliveryLng: order.delivery_lng,
+        radiusM,
+      });
+      if (deps.deliveryGeoEnforce === true && !proof.geo_match && !geoOverride) {
+        throw new AppError("GEO_MISMATCH", 409, "Rider is too far from the drop-off", {
+          distance_m: proof.distance_m,
+          radius_m: proof.radius_m,
+          flags: proof.flags,
+        });
+      }
+      await appendTimelineEvent(client, orderId, "delivery_proof_recorded", {
+        proof_id: proof.id,
+        geo_match: proof.geo_match,
+        distance_m: proof.distance_m,
+        radius_m: proof.radius_m,
+        override: geoOverride,
+      });
+    }
 
     // Audit timeline + transactional outbox, in the same transaction as the
     // state change: neither can drift from the committed status.
@@ -354,8 +389,26 @@ export async function changeStatus(
   orderId: string,
   to: OrderStatus,
   actor: StatusActor,
+  options: { geoOverride?: boolean } = {},
 ): Promise<OrderJson> {
-  const change = await applyStatusChange(deps, orderId, to, actor);
+  let change: StatusChange;
+  try {
+    change = await applyStatusChange(deps, orderId, to, actor, options.geoOverride === true);
+  } catch (error) {
+    // A rejected far delivery rolled back; leave a durable audit row for ops.
+    if (error instanceof AppError && error.code === "GEO_MISMATCH") {
+      const details = (error.details ?? {}) as { distance_m?: number | null; radius_m?: number | null };
+      try {
+        await appendTimelineStandalone(deps.db, orderId, "geo_mismatch_rejected", {
+          distance_m: details.distance_m ?? null,
+          radius_m: details.radius_m ?? null,
+        });
+      } catch (timelineError) {
+        deps.onError?.(timelineError);
+      }
+    }
+    throw error;
+  }
 
   // The change is committed: the outbox row staged in the transaction is
   // published to the SSE gateway (relay in the server, immediate drain in

@@ -7,6 +7,12 @@ import {
   type DelayOrder,
   type OrderEvent,
 } from "../support/delayClassifier.js";
+import {
+  confirmApproval,
+  createApproval,
+  getApproval,
+  rejectApproval,
+} from "../approvals/manager.js";
 
 /**
  * Ops/admin routes, registered under `/api/ops`.
@@ -23,6 +29,32 @@ const classifyDelayBodySchema = {
   required: ["order_id"],
   properties: {
     order_id: { type: "string", pattern: UUID_PATTERN },
+  },
+} as const;
+
+const approvalIdPattern = "^apr_[A-Za-z0-9_-]{4,60}$";
+
+const approvalParamsSchema = {
+  type: "object",
+  required: ["id"],
+  properties: {
+    id: { type: "string", pattern: approvalIdPattern },
+  },
+} as const;
+
+const createApprovalBodySchema = {
+  type: "object",
+  required: ["order_id"],
+  properties: {
+    order_id: { type: "string", pattern: UUID_PATTERN },
+    reason: { type: "string", maxLength: 500 },
+  },
+} as const;
+
+const decisionBodySchema = {
+  type: "object",
+  properties: {
+    reason: { type: "string", maxLength: 500 },
   },
 } as const;
 
@@ -80,5 +112,85 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
         now: new Date(),
       });
     },
+  );
+
+  // --- HITL approvals: risky ops actions are proposed as tickets and executed
+  // only after a second explicit confirmation (Redis lock + optimistic check).
+
+  app.post<{ Body: { order_id: string; reason?: string } }>(
+    "/approvals",
+    {
+      preHandler: [app.authenticate, requireRole("admin")],
+      schema: {
+        tags: ["ops"],
+        summary: "Propose a force-cancel approval ticket for a READY/PICKED_UP order",
+        body: createApprovalBodySchema,
+      },
+    },
+    async (request, reply) => {
+      const ticket = await createApproval(
+        { db: app.db, redis: app.redis, onError: (error) => request.log.warn({ err: error }, "approval side effect failed") },
+        {
+          orderId: request.body.order_id,
+          proposedBy: request.user.sub,
+          reason: request.body.reason,
+          ttlSec: app.config.approvalTtlSec,
+        },
+      );
+      return reply.code(201).send(ticket);
+    },
+  );
+
+  app.get<{ Params: { id: string } }>(
+    "/approvals/:id",
+    {
+      preHandler: [app.authenticate, requireRole("admin")],
+      schema: {
+        tags: ["ops"],
+        summary: "Get an approval ticket",
+        params: approvalParamsSchema,
+      },
+    },
+    async (request) => getApproval(app.db, request.params.id),
+  );
+
+  app.post<{ Params: { id: string }; Body: { reason?: string } }>(
+    "/approvals/:id/confirm",
+    {
+      preHandler: [app.authenticate, requireRole("admin")],
+      schema: {
+        tags: ["ops"],
+        summary: "Confirm a pending approval (executes the force-cancel once)",
+        params: approvalParamsSchema,
+        body: decisionBodySchema,
+      },
+    },
+    async (request) =>
+      confirmApproval(
+        { db: app.db, redis: app.redis, onError: (error) => request.log.warn({ err: error }, "approval side effect failed") },
+        request.params.id,
+        { userId: request.user.sub },
+        request.body?.reason,
+      ),
+  );
+
+  app.post<{ Params: { id: string }; Body: { reason?: string } }>(
+    "/approvals/:id/reject",
+    {
+      preHandler: [app.authenticate, requireRole("admin")],
+      schema: {
+        tags: ["ops"],
+        summary: "Reject a pending approval (the order is untouched)",
+        params: approvalParamsSchema,
+        body: decisionBodySchema,
+      },
+    },
+    async (request) =>
+      rejectApproval(
+        { db: app.db, redis: app.redis, onError: (error) => request.log.warn({ err: error }, "approval side effect failed") },
+        request.params.id,
+        { userId: request.user.sub },
+        request.body?.reason,
+      ),
   );
 }

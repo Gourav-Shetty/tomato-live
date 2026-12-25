@@ -144,6 +144,16 @@ export async function publishOutboxEvent(
         await publishMany(redis, [ops("order.ready")]);
         return;
       }
+      case "order.event": {
+        // Generic order-channel event: payload carries `type` and `data`.
+        const type = typeof payload.type === "string" ? payload.type : "order_event";
+        const messages = [ops(type)];
+        if (orderId !== null) {
+          messages.unshift({ channel: orderChannel(orderId), payload: { type, data: payload.data ?? payload } });
+        }
+        await publishMany(redis, messages);
+        return;
+      }
       default: {
         // Generic ops event: the payload carries its own `type`.
         const type = typeof payload.type === "string" ? payload.type : topic;

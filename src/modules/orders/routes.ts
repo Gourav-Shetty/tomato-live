@@ -5,7 +5,9 @@ import { createOrder, getOrder, type CreateOrderInput } from "./service.js";
 import { changeStatus } from "./statusService.js";
 import { ORDER_STATUSES, type OrderStatus } from "./stateMachine.js";
 import { listTimelineEvents } from "./timeline.js";
+import { getLatestProof, toProofJson } from "./proof.js";
 import { osrmConfigFrom } from "../tracking/osrm.js";
+import { AppError } from "../../errors.js";
 
 const itemSchema = {
   type: "object",
@@ -64,6 +66,8 @@ const changeStatusBodySchema = {
   required: ["status"],
   properties: {
     status: { type: "string", enum: [...ORDER_STATUSES] },
+    // Explicit override for the geo-fenced proof of delivery (ops/testing).
+    override: { type: "boolean" },
   },
 } as const;
 
@@ -190,7 +194,7 @@ export async function orderRoutes(app: FastifyInstance): Promise<void> {
     },
   );
 
-  app.post<{ Params: { id: string }; Body: { status: OrderStatus } }>(
+  app.post<{ Params: { id: string }; Body: { status: OrderStatus; override?: boolean } }>(
     "/:id/status",
     {
       // Any authenticated role may ask; the state machine decides who may act.
@@ -209,6 +213,8 @@ export async function orderRoutes(app: FastifyInstance): Promise<void> {
           redis: app.redis,
           jitEnabled: app.config.jitEnabled,
           osrm: osrmConfigFrom(app.config),
+          deliveryGeoEnforce: app.config.deliveryGeoEnforce,
+          deliveryGeoRadiusM: app.config.deliveryGeoRadiusM,
           onError: (error) => request.log.error({ err: error }, "status event publish failed"),
         },
         request.params.id,
@@ -217,7 +223,34 @@ export async function orderRoutes(app: FastifyInstance): Promise<void> {
           userId: request.user.sub,
           role: request.user.role,
         },
+        { geoOverride: request.body.override === true },
       ),
+  );
+
+  app.get<{ Params: { id: string } }>(
+    "/:id/proof",
+    {
+      preHandler: [app.authenticate],
+      schema: {
+        tags: ["orders"],
+        summary: "Latest geo-verified proof of delivery for an order",
+        params: orderParamsSchema,
+      },
+    },
+    async (request) => {
+      // Same object-level authorization as GET /:id (403/404 before any read).
+      await getOrder({ db: app.db }, request.params.id, {
+        userId: request.user.sub,
+        role: request.user.role,
+      });
+      const proof = await getLatestProof(app.db, request.params.id);
+      if (proof === null) {
+        throw new AppError("NOT_FOUND", 404, "No delivery proof for this order", {
+          order_id: request.params.id,
+        });
+      }
+      return toProofJson(proof);
+    },
   );
 
   app.get<{ Params: { id: string }; Querystring: { token?: string } }>(

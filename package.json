@@ -10,7 +10,8 @@
     "start": "node dist/server.js",
     "test": "vitest run",
     "migrate": "tsx scripts/migrate.ts",
-    "seed": "tsx scripts/seed.ts"
+    "seed": "tsx scripts/seed.ts",
+    "seed:e2e": "tsx scripts/seed-e2e.ts"
   },
   "keywords": [],
   "author": "",

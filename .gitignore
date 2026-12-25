@@ -2,3 +2,5 @@ node_modules/
 dist/
 .env
 coverage/
+logs/
+e2e-seed-manifest.json

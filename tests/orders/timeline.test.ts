@@ -177,6 +177,7 @@ describe("GET /api/orders/:id/timeline", () => {
       "offer_accepted",
       "rider_assigned",
       "order_picked_up",
+      "delivery_proof_recorded",
       "order_delivered",
     ]);
     const events = body.events as Array<Record<string, unknown>>;
