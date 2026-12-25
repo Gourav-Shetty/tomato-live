@@ -4,6 +4,8 @@ import { authenticateStream, handleOrderTrack } from "../tracking/sse.js";
 import { createOrder, getOrder, type CreateOrderInput } from "./service.js";
 import { changeStatus } from "./statusService.js";
 import { ORDER_STATUSES, type OrderStatus } from "./stateMachine.js";
+import { listTimelineEvents } from "./timeline.js";
+import { osrmConfigFrom } from "../tracking/osrm.js";
 
 const itemSchema = {
   type: "object",
@@ -42,6 +44,8 @@ const createOrderBodySchema = {
     delivery_lng: { type: "number", minimum: -180, maximum: 180 },
     total: { type: "number", minimum: 0 },
     total_cents: { type: "integer", minimum: 0 },
+    // Optional promised delivery time (ISO 8601, future); drives JIT hold + SLA credits.
+    promised_at: { type: "string", minLength: 1 },
   },
   // Either restaurant id spelling satisfies the contract.
   anyOf: [{ required: ["restaurant_id"] }, { required: ["restaurantId"] }],
@@ -68,6 +72,15 @@ const trackQuerySchema = {
   properties: {
     // EventSource cannot set headers, so the stream also accepts ?token=.
     token: { type: "string" },
+  },
+} as const;
+
+const timelineQuerySchema = {
+  type: "object",
+  properties: {
+    limit: { type: "integer", minimum: 1, maximum: 200 },
+    cursor: { type: "string" },
+    kinds: { type: "string" },
   },
 } as const;
 
@@ -145,6 +158,38 @@ export async function orderRoutes(app: FastifyInstance): Promise<void> {
       ),
   );
 
+  app.get<{
+    Params: { id: string };
+    Querystring: { limit?: number; cursor?: string; kinds?: string };
+  }>(
+    "/:id/timeline",
+    {
+      preHandler: [app.authenticate],
+      schema: {
+        tags: ["orders"],
+        summary: "Cursor-paginated order timeline (audit trail)",
+        params: orderParamsSchema,
+        querystring: timelineQuerySchema,
+      },
+    },
+    async (request) => {
+      // Same object-level authorization as GET /:id (403/404 before any read).
+      await getOrder({ db: app.db }, request.params.id, {
+        userId: request.user.sub,
+        role: request.user.role,
+      });
+      const kinds = (request.query.kinds ?? "")
+        .split(",")
+        .map((kind) => kind.trim())
+        .filter((kind) => kind !== "");
+      return listTimelineEvents(app.db, request.params.id, {
+        limit: request.query.limit,
+        cursor: request.query.cursor,
+        kinds,
+      });
+    },
+  );
+
   app.post<{ Params: { id: string }; Body: { status: OrderStatus } }>(
     "/:id/status",
     {
@@ -162,6 +207,8 @@ export async function orderRoutes(app: FastifyInstance): Promise<void> {
         {
           db: app.db,
           redis: app.redis,
+          jitEnabled: app.config.jitEnabled,
+          osrm: osrmConfigFrom(app.config),
           onError: (error) => request.log.error({ err: error }, "status event publish failed"),
         },
         request.params.id,

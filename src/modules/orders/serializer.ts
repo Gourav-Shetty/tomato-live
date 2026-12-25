@@ -17,6 +17,8 @@ export type OrderRow = {
   delivery_lng: number | null;
   rider_id: string | null;
   created_at: Date | string;
+  /** Optional promised delivery time (SLA anchor) for JIT hold and credits. */
+  promised_at?: Date | string | null;
 };
 
 /** Columns of an `order_items` row this module reads. */
@@ -47,6 +49,8 @@ export type OrderJson = {
   customer_id: string;
   rider_id: string | null;
   created_at: string;
+  /** Promised delivery time (ISO 8601) when the customer set one; else null. */
+  promised_at: string | null;
 };
 
 /** Paise to rupees, keeping exactly the two decimal places cents carry. */
@@ -83,5 +87,9 @@ export function serializeOrder(
     customer_id: row.customer_id,
     rider_id: row.rider_id,
     created_at: new Date(row.created_at).toISOString(),
+    promised_at:
+      row.promised_at === undefined || row.promised_at === null
+        ? null
+        : new Date(row.promised_at).toISOString(),
   };
 }

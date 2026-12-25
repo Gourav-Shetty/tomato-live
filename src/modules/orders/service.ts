@@ -3,7 +3,8 @@ import type { Redis } from "ioredis";
 import type { Pool } from "pg";
 import { AppError } from "../../errors.js";
 import type { Role } from "../../auth/guards.js";
-import { computeSurge, recordOrderDemand } from "../dispatch/surge.js";
+import { computeH3Surge, h3CellFor, recordH3Demand } from "../dispatch/h3.js";
+import { recordOrderDemand } from "../dispatch/surge.js";
 import type { LatLng } from "../tracking/eta.js";
 import {
   serializeOrder,
@@ -11,6 +12,7 @@ import {
   type OrderJson,
   type OrderRow,
 } from "./serializer.js";
+import { appendTimelineEvent } from "./timeline.js";
 
 /** One requested line item; prices are rupees, `price` is an alias of `unit_price`. */
 export type CreateOrderItemInput = {
@@ -37,6 +39,8 @@ export type CreateOrderInput = {
   delivery_lng?: number;
   total?: number;
   total_cents?: number;
+  /** Optional promised delivery time (ISO 8601, must be in the future). */
+  promised_at?: string;
 };
 
 /** What the service needs from the app. */
@@ -68,6 +72,7 @@ type NormalizedBody = {
   items: NormalizedItem[];
   delivery: { lat: number; lng: number } | null;
   total_cents: number | null;
+  promised_at: string | null;
 };
 
 type StoredResponse = {
@@ -124,6 +129,18 @@ function normalize(body: CreateOrderInput): NormalizedBody {
         ? Math.round(body.total * 100)
         : null;
 
+  let promisedAt: string | null = null;
+  if (body.promised_at !== undefined && body.promised_at !== null) {
+    const parsed = new Date(body.promised_at);
+    if (typeof body.promised_at !== "string" || Number.isNaN(parsed.getTime())) {
+      throw new AppError("VALIDATION_ERROR", 400, "promised_at must be an ISO 8601 timestamp");
+    }
+    if (parsed.getTime() <= Date.now()) {
+      throw new AppError("VALIDATION_ERROR", 400, "promised_at must be in the future");
+    }
+    promisedAt = parsed.toISOString();
+  }
+
   return {
     restaurant_id: restaurantId,
     items,
@@ -131,6 +148,7 @@ function normalize(body: CreateOrderInput): NormalizedBody {
     // With items the total is computed from them, so an explicit total is
     // irrelevant to the result and must not split the idempotency hash.
     total_cents: items.length > 0 ? null : explicitTotalCents,
+    promised_at: promisedAt,
   };
 }
 
@@ -149,24 +167,26 @@ function resolveTotalCents(body: NormalizedBody): number {
 }
 
 /**
- * Current surge for a point, or the base multiplier when Redis is absent or
+ * Current H3 surge for a point, or the base multiplier when Redis is absent or
  * the read fails: a pricing hint must never fail an order request.
  */
 async function currentSurge(deps: OrderDeps, point: LatLng): Promise<number> {
   if (!deps.redis) return 1;
   try {
-    return await computeSurge({ redis: deps.redis }, point, new Date());
+    return await computeH3Surge(deps.redis, h3CellFor(point), new Date());
   } catch (error) {
     deps.onError?.(error);
     return 1;
   }
 }
 
-/** Best-effort demand write; a lost entry only skews the next multiplier. */
+/** Best-effort demand write (H3 hex + legacy grid); a lost entry only skews the next multiplier. */
 async function recordDemand(deps: OrderDeps, point: LatLng, orderId: string): Promise<void> {
   if (!deps.redis) return;
+  const now = new Date();
   try {
-    await recordOrderDemand(deps.redis, point, orderId, new Date());
+    await recordH3Demand(deps.redis, h3CellFor(point), orderId, now);
+    await recordOrderDemand(deps.redis, point, orderId, now);
   } catch (error) {
     deps.onError?.(error);
   }
@@ -249,11 +269,11 @@ export async function createOrder(
     const restaurantPoint: LatLng = { lat: restaurant.rows[0].lat, lng: restaurant.rows[0].lng };
 
     const inserted = await client.query<OrderRow>(
-      `INSERT INTO orders (customer_id, restaurant_id, total_cents, delivery_lat, delivery_lng)
-       VALUES ($1, $2, $3, $4, $5)
+      `INSERT INTO orders (customer_id, restaurant_id, total_cents, delivery_lat, delivery_lng, promised_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING id, customer_id, restaurant_id, status, total_cents,
-                 delivery_lat, delivery_lng, rider_id, created_at`,
-      [userId, normalized.restaurant_id, totalCents, deliveryLat, deliveryLng],
+                 delivery_lat, delivery_lng, rider_id, created_at, promised_at`,
+      [userId, normalized.restaurant_id, totalCents, deliveryLat, deliveryLng, normalized.promised_at],
     );
     const row = inserted.rows[0];
 
@@ -267,6 +287,9 @@ export async function createOrder(
       );
       items.push(insertedItem.rows[0]);
     }
+
+    // Timeline row in the same transaction: the audit trail can never drift.
+    await appendTimelineEvent(client, row.id, "order_placed", { status: "PLACED" });
 
     // The multiplier is read before this order's own demand is recorded, so
     // the response and the stored idempotency body agree on replay.
@@ -340,7 +363,7 @@ export async function getOrder(
 ): Promise<OrderJson> {
   const found = await deps.db.query<OrderRow>(
     `SELECT id, customer_id, restaurant_id, status, total_cents,
-            delivery_lat, delivery_lng, rider_id, created_at
+            delivery_lat, delivery_lng, rider_id, created_at, promised_at
        FROM orders
       WHERE id = $1`,
     [orderId],

@@ -34,6 +34,8 @@ import {
   surgeDemandKey,
   surgeSupplyKey,
 } from "../../src/modules/dispatch/surge.js";
+import { indexRider } from "../helpers/stores.js";
+import { h3CellFor, h3DemandKey, h3Disk, h3RidersKey } from "../../src/modules/dispatch/h3.js";
 
 /**
  * Surge-aware assignment tests.
@@ -142,8 +144,7 @@ async function makeRider(opts: { lat: number; lng: number }): Promise<string> {
     [userId, 2, "available"],
   );
   const riderId = res.rows[0].id;
-  await redis.geoadd("riders:geo", opts.lng, opts.lat, riderId);
-  await redis.set(`riders:online:${riderId}`, String(Date.now()), "EX", 60);
+  await indexRider(redis, riderId, opts.lat, opts.lng, true);
   return riderId;
 }
 
@@ -368,14 +369,14 @@ describe("order JSON and demand", () => {
   });
 });
 
-describe("dispatch ranking", () => {
-  /** Cache reads during one dispatch: one per distinct cell when memoized. */
+describe("dispatch ranking (H3 hex surge)", () => {
+  /** Cache reads during one dispatch: one per distinct H3 cell when memoized. */
   async function surgeCacheReads<T>(run: () => Promise<T>): Promise<{ result: T; reads: number }> {
     const get = vi.spyOn(redis, "get");
     try {
       const result = await run();
       const reads = get.mock.calls.filter(([key]) =>
-        String(key).startsWith("surge:cache:"),
+        String(key).startsWith("h3:cell:") && String(key).endsWith(":surge"),
       ).length;
       return { result, reads };
     } finally {
@@ -383,34 +384,46 @@ describe("dispatch ranking", () => {
     }
   }
 
-  it("computes surge once per cell for several candidates in the same cell", async () => {
-    // Three riders, all inside cell 12.97:77.59.
+  /** Seed H3 demand/supply counters for one cell. */
+  async function seedH3(cell: string, orders: number, riders: number, now = Date.now()): Promise<void> {
+    for (let i = 0; i < orders; i += 1) await redis.zadd(h3DemandKey(cell), now - i, `order-${cell}-${i}`);
+    for (let i = 0; i < riders; i += 1) await redis.zadd(h3RidersKey(cell), now - i, `rider-${cell}-${i}`);
+  }
+
+  it("computes surge once per H3 cell for several candidates in the same cell", async () => {
+    // Three riders, all inside H3 cell 8860145b4bfffff (~460 m hexagon).
     await makeRider({ lat: 12.9701, lng: 77.5901 });
-    await makeRider({ lat: 12.972, lng: 77.592 });
-    await makeRider({ lat: 12.974, lng: 77.594 });
-    await seed(POINT, 1, 5);
+    await makeRider({ lat: 12.9698, lng: 77.5902 });
+    await makeRider({ lat: 12.9706, lng: 77.5899 });
+    await seedH3(h3CellFor({ lat: 12.97, lng: 77.59 }), 1, 5);
 
     const order = await makeOrder();
     const { result, reads } = await surgeCacheReads(() => dispatchOrder(deps, order));
 
     expect(result).toBe("offered");
-    // Memoized by cell: three candidates, one surge computation.
+    // Memoized by H3 cell: three candidates, one surge computation.
     expect(reads).toBe(1);
   });
 
   it("offers a farther rider when distance/surge ranks it better", async () => {
-    // ~400 m from the restaurant, in an oversupplied cell: surge clamps to 1.
+    // ~400 m from the restaurant, in a well-supplied cell: surge clamps to 1.
     const near = await makeRider({ lat: 12.9736, lng: 77.59 });
-    // ~720 m away, but its cell is starved: 10 orders over 2 riders -> 2.5.
+    // ~720 m away, in a starved neighbouring cell: surge climbs to 2.5.
     const surged = await makeRider({ lat: 12.9765, lng: 77.59 });
-    await seed({ lat: 12.9736, lng: 77.59 }, 1, 10);
-    await seed({ lat: 12.9765, lng: 77.59 }, 10, 2);
+    const nearCell = h3CellFor({ lat: 12.9736, lng: 77.59 });
+    const surgedCell = h3CellFor({ lat: 12.9765, lng: 77.59 });
+    const nearRing = new Set(h3Disk(nearCell, 1));
+    const surgedRing = h3Disk(surgedCell, 1);
+    // Demand only in the surged cell's ring-1 cells that are NOT in the near
+    // cell's ring; supply only in the near cell's ring-only cells.
+    for (const cell of surgedRing.filter((c) => !nearRing.has(c))) await seedH3(cell, 10, 0);
+    for (const cell of [...nearRing].filter((c) => !surgedRing.includes(c))) await seedH3(cell, 0, 10);
 
     const order = await makeOrder();
     const { result, reads } = await surgeCacheReads(() => dispatchOrder(deps, order));
 
     expect(result).toBe("offered");
-    // Two distinct cells: each is computed once, and the rank still reorders.
+    // Two distinct H3 cells: each is computed once, and the rank still reorders.
     expect(reads).toBe(2);
     // Plain distance would pick `near`; distance/surge picks `surged`.
     expect(await pendingOfferRider(order)).toBe(surged);

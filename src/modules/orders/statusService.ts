@@ -2,8 +2,10 @@ import type { Pool, PoolClient } from "pg";
 import type { Redis } from "ioredis";
 import { AppError } from "../../errors.js";
 import type { Role } from "../../auth/guards.js";
-import { computeSurge } from "../dispatch/surge.js";
-import { publishOrderEvent } from "../tracking/pubsub.js";
+import { computeH3Surge, h3CellFor } from "../dispatch/h3.js";
+import { notifyOutbox, stageEvent } from "../outbox/outbox.js";
+import { AVG_SPEED_MPS, haversineMeters, O2A_BASE_SEC } from "../tracking/eta.js";
+import { getRoadDuration, type OsrmConfig } from "../tracking/osrm.js";
 import {
   serializeOrder,
   type OrderItemRow,
@@ -16,6 +18,7 @@ import {
   type OrderStatus,
   type TransitionActor,
 } from "./stateMachine.js";
+import { appendTimelineEvent, type TimelineKind } from "./timeline.js";
 
 /**
  * Applies a status change to an order: lock, authorize, gate, record, update.
@@ -35,12 +38,16 @@ export type StatusDeps = {
    * change still applies; only the notification is skipped.
    */
   redis?: Redis;
+  /** JIT hold: when true (default), a READY order with `promised_at` delays dispatch. */
+  jitEnabled?: boolean;
+  /** Optional OSRM config for the JIT hold's first-mile estimate. */
+  osrm?: OsrmConfig;
   /** Receives post-commit publish failures; they never fail the request. */
   onError?: (error: unknown) => void;
 };
 
-/** Called after an order commits as READY; Task 12 points it at the queue. */
-export type DispatchOnReady = (orderId: string) => Promise<void>;
+/** Called after an order commits as READY; the optional delay is the JIT hold. */
+export type DispatchOnReady = (orderId: string, delayMs?: number) => Promise<void>;
 
 /**
  * Dispatch seam.
@@ -60,8 +67,8 @@ export function setDispatchOnReady(fn: DispatchOnReady): void {
 /** An `orders` row plus the payment flag the gate reads. */
 type OrderStateRow = OrderRow & { payment_status: string };
 
-/** One transaction's outcome: the order JSON, and whether anything changed. */
-type StatusChange = { order: OrderJson; changed: boolean };
+/** One transaction's outcome: the order JSON, whether anything changed, and any JIT hold. */
+type StatusChange = { order: OrderJson; changed: boolean; holdMs: number };
 
 async function loadItems(client: PoolClient, orderId: string): Promise<OrderItemRow[]> {
   const res = await client.query<OrderItemRow>(
@@ -92,9 +99,27 @@ async function orderSurge(
     );
     const row = res.rows[0];
     if (row === undefined) return 1;
-    return await computeSurge({ redis: deps.redis }, row, new Date());
+    return await computeH3Surge(deps.redis, h3CellFor(row), new Date());
   } catch {
     return 1;
+  }
+}
+
+/** Timeline kind for a committed status transition. */
+function timelineKindFor(to: OrderStatus): TimelineKind {
+  switch (to) {
+    case "ACCEPTED":
+      return "order_accepted";
+    case "READY":
+      return "order_ready";
+    case "PICKED_UP":
+      return "order_picked_up";
+    case "DELIVERED":
+      return "order_delivered";
+    case "CANCELLED":
+      return "order_cancelled";
+    default:
+      return "order_placed";
   }
 }
 
@@ -191,7 +216,7 @@ async function applyStatusChange(
 
     const locked = await client.query<OrderStateRow>(
       `SELECT id, customer_id, restaurant_id, status, payment_status, total_cents,
-              delivery_lat, delivery_lng, rider_id, created_at
+              delivery_lat, delivery_lng, rider_id, created_at, promised_at
          FROM orders
         WHERE id = $1
         FOR UPDATE`,
@@ -213,7 +238,7 @@ async function applyStatusChange(
         throw new AppError("FORBIDDEN", 403, "Forbidden", { order_id: orderId });
       }
       await client.query("COMMIT");
-      return { order: serializeOrder(order, items, surge), changed: false };
+      return { order: serializeOrder(order, items, surge), changed: false, holdMs: 0 };
     }
 
     const transition = canTransition(from, to, context);
@@ -233,7 +258,7 @@ async function applyStatusChange(
           SET status = $2, updated_at = now(), version = version + 1
         WHERE id = $1
         RETURNING id, customer_id, restaurant_id, status, total_cents,
-                  delivery_lat, delivery_lng, rider_id, created_at`,
+                  delivery_lat, delivery_lng, rider_id, created_at, promised_at`,
       [orderId, to],
     );
     await client.query(
@@ -243,8 +268,71 @@ async function applyStatusChange(
     );
     await applyDeliveryChange(client, orderId, to);
 
+    // Audit timeline + transactional outbox, in the same transaction as the
+    // state change: neither can drift from the committed status.
+    const at = new Date().toISOString();
+    await appendTimelineEvent(client, orderId, timelineKindFor(to), {
+      from,
+      to,
+      actor_id: actor.userId,
+    });
+    await stageEvent(client, "order.status", `${orderId}:order.status:${to}`, {
+      order_id: orderId,
+      status: to,
+      at,
+    });
+    if (to === "READY") {
+      await stageEvent(client, "order.ready", `${orderId}:order.ready`, { order_id: orderId });
+    }
+
+    // JIT hold: when the customer set a promised time, delay dispatch until
+    // the rider would arrive at the restaurant just as the food is packed:
+    // hold = promised_at - now - (first-mile + O2A). A non-positive hold
+    // dispatches immediately.
+    let holdMs = 0;
+    if (to === "READY" && deps.jitEnabled !== false && order.promised_at) {
+      const promisedMs = new Date(order.promised_at).getTime();
+      if (Number.isFinite(promisedMs)) {
+        const restaurantRes = await client.query<{ lat: number; lng: number }>(
+          "SELECT lat, lng FROM restaurants WHERE id = $1",
+          [order.restaurant_id],
+        );
+        const restaurant = restaurantRes.rows[0];
+        if (restaurant !== undefined) {
+          const restaurantPoint = { lat: restaurant.lat, lng: restaurant.lng };
+          const customerPoint =
+            order.delivery_lat !== null && order.delivery_lng !== null
+              ? { lat: order.delivery_lat, lng: order.delivery_lng }
+              : restaurantPoint;
+          let fmSec = haversineMeters(restaurantPoint, customerPoint) / AVG_SPEED_MPS;
+          if (deps.osrm && deps.osrm.url !== "" && deps.redis) {
+            const road = await getRoadDuration(
+              deps.redis,
+              "driving",
+              restaurantPoint,
+              customerPoint,
+              deps.osrm,
+            );
+            if (road !== null) fmSec = road;
+          }
+          const hold = promisedMs - Date.now() - (fmSec + O2A_BASE_SEC) * 1000;
+          if (hold > 0) {
+            holdMs = Math.round(hold);
+            await client.query(
+              "UPDATE orders SET jit_hold_until = now() + ($2::int * interval '1 millisecond') WHERE id = $1",
+              [orderId, holdMs],
+            );
+            await appendTimelineEvent(client, orderId, "jit_hold_scheduled", {
+              hold_ms: holdMs,
+              promised_at: new Date(promisedMs).toISOString(),
+            });
+          }
+        }
+      }
+    }
+
     await client.query("COMMIT");
-    return { order: serializeOrder(updated.rows[0], items, surge), changed: true };
+    return { order: serializeOrder(updated.rows[0], items, surge), changed: true, holdMs };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
     throw error;
@@ -269,19 +357,12 @@ export async function changeStatus(
 ): Promise<OrderJson> {
   const change = await applyStatusChange(deps, orderId, to, actor);
 
-  // The change is committed: announce it to the SSE gateway. A publish
-  // failure is logged by the caller and never fails the HTTP response. A
-  // no-op re-post changed nothing, so it emits nothing.
-  if (change.changed && deps.redis) {
-    await publishOrderEvent(
-      deps.redis,
-      orderId,
-      {
-        type: "status",
-        data: { order_id: orderId, status: change.order.status, at: new Date().toISOString() },
-      },
-      (error) => deps.onError?.(error),
-    );
+  // The change is committed: the outbox row staged in the transaction is
+  // published to the SSE gateway (relay in the server, immediate drain in
+  // tests). A publish failure is logged by the caller and never fails the HTTP
+  // response. A no-op re-post changed nothing, so it emits nothing.
+  if (change.changed) {
+    await notifyOutbox({ db: deps.db, redis: deps.redis, onError: deps.onError });
   }
 
   if (to === "READY") {
@@ -289,8 +370,10 @@ export async function changeStatus(
     // duplicate enqueue a no-op, so re-posting is a free retry when an earlier
     // enqueue failed. The status change is already committed either way, so a
     // failed enqueue must never turn it into a 500 - the hook's owner logs it.
+    // A positive holdMs is the JIT delay for the dispatch job.
     try {
-      await dispatchOnReady(orderId);
+      if (change.holdMs > 0) await dispatchOnReady(orderId, change.holdMs);
+      else await dispatchOnReady(orderId);
     } catch {
       // Intentionally swallowed: see above.
     }

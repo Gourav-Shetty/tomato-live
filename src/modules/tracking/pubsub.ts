@@ -23,6 +23,9 @@ export function riderChannel(riderId: string): string {
   return `rider:${riderId}`;
 }
 
+/** Global channel powering the /ops God-View: every outbox event lands here. */
+export const OPS_LIVE_CHANNEL = "ops:live-stream";
+
 /**
  * Publish one JSON payload to several channels in a single Redis pipeline.
  *

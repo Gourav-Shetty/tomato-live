@@ -86,12 +86,16 @@ export function createOfferTimeoutQueue(redisUrl: string): Queue<OfferTimeoutJob
 export async function enqueueDispatch(
   queue: Queue<DispatchJobData>,
   orderId: string,
+  delayMs?: number,
 ): Promise<void> {
   await queue.add(
     DISPATCH_JOB_NAME,
     { orderId },
     {
       jobId: dispatchJobId(orderId),
+      // JIT hold: a positive delay keeps the job scheduled until the rider
+      // should leave for the restaurant. Zero/undefined dispatches now.
+      ...(delayMs !== undefined && delayMs > 0 ? { delay: delayMs } : {}),
       removeOnComplete: true,
       removeOnFail: true,
       attempts: 3,

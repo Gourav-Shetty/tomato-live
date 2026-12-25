@@ -3,6 +3,8 @@ import { Pool } from "pg";
 import type { Redis } from "ioredis";
 import { runMigrations } from "../../src/db/migrate.js";
 import { createRedis, closeRedis } from "../../src/redis/client.js";
+import { h3CellFor, queueH3Supply, riderH3Key } from "../../src/modules/dispatch/h3.js";
+import { onlineKey, RIDERS_GEO_KEY } from "../../src/modules/riders/presence.js";
 
 /**
  * Real Postgres + Redis setup for integration suites.
@@ -85,6 +87,30 @@ export async function createTestStores(opts: {
   const db = new Pool({ connectionString: databaseUrl, max: opts.poolMax ?? 5 });
   const redis = createRedis(testRedisUrl());
   return { db, redis };
+}
+
+/**
+ * Index a rider for dispatch the way a real ping does: GEO position, presence
+ * TTL key, and H3 cell membership (the spatial brain dispatch expands rings
+ * over). `online: false` keeps only the GEO entry, like an expired presence.
+ */
+export async function indexRider(
+  redis: Redis,
+  riderId: string,
+  lat: number,
+  lng: number,
+  online = true,
+): Promise<void> {
+  const pipeline = redis.pipeline();
+  pipeline.geoadd(RIDERS_GEO_KEY, lng, lat, riderId);
+  if (online) {
+    const now = new Date();
+    const cell = h3CellFor({ lat, lng });
+    pipeline.set(onlineKey(riderId), String(now.getTime()), "EX", 60);
+    pipeline.set(riderH3Key(riderId), cell);
+    queueH3Supply(pipeline, cell, riderId, now, 60);
+  }
+  await pipeline.exec();
 }
 
 /** FLUSHDB on database 1 only; a client on any other database is a bug. */

@@ -3,7 +3,8 @@ import type { Queue } from "bullmq";
 import type { Redis } from "ioredis";
 import type { Pool, PoolClient } from "pg";
 import { AppError } from "../../errors.js";
-import { publishEvent } from "../tracking/pubsub.js";
+import { notifyOutbox, stageEvent } from "../outbox/outbox.js";
+import { appendTimelineEvent } from "../orders/timeline.js";
 import { offerTimeoutJobId, type OfferTimeoutJobData } from "../dispatch/queue.js";
 
 /**
@@ -235,7 +236,31 @@ async function acceptInTransaction(
     [order.id, riderId],
   );
 
-  return { kind: "accepted", orderId: order.id, deliveryId: delivery.rows[0].id };
+  // Audit timeline + transactional outbox, in the same transaction as the
+  // assignment: the events can never describe a state that did not commit.
+  const deliveryId = delivery.rows[0].id;
+  await appendTimelineEvent(client, order.id, "offer_accepted", {
+    offer_id: offerId,
+    rider_id: riderId,
+    delivery_id: deliveryId,
+  });
+  await appendTimelineEvent(client, order.id, "rider_assigned", {
+    rider_id: riderId,
+    delivery_id: deliveryId,
+  });
+  await stageEvent(client, "offer.accepted", `${order.id}:offer.accepted:${offerId}`, {
+    order_id: order.id,
+    offer_id: offerId,
+    rider_id: riderId,
+    delivery_id: deliveryId,
+  });
+  await stageEvent(client, "rider.assigned", `${order.id}:rider.assigned:${offerId}`, {
+    order_id: order.id,
+    rider_id: riderId,
+    delivery_id: deliveryId,
+  });
+
+  return { kind: "accepted", orderId: order.id, deliveryId };
 }
 
 /** Remove the accepted offer's delayed timeout job; no-op without the queue. */
@@ -248,36 +273,6 @@ async function removeTimeoutJob(deps: AcceptDeps, offerId: string): Promise<void
     // offers, so a leftover job is harmless.
     deps.onError?.(error);
   }
-}
-
-/** Publish the two post-accept events on the order and rider channels. */
-async function publishAccepted(
-  deps: AcceptDeps,
-  result: { orderId: string; riderId: string; offerId: string; deliveryId: string },
-): Promise<void> {
-  const base = {
-    order_id: result.orderId,
-    offer_id: result.offerId,
-    rider_id: result.riderId,
-    delivery_id: result.deliveryId,
-  };
-  await publishEvent(
-    deps.redis,
-    [`order:${result.orderId}`, `rider:${result.riderId}`],
-    { type: "offer_accepted", ...base },
-    deps.onError,
-  );
-  await publishEvent(
-    deps.redis,
-    [`order:${result.orderId}`],
-    {
-      type: "rider_assigned",
-      order_id: result.orderId,
-      rider_id: result.riderId,
-      delivery_id: result.deliveryId,
-    },
-    deps.onError,
-  );
 }
 
 /**
@@ -315,11 +310,8 @@ export async function acceptOffer(
   if (outcome.kind === "error") throw outcome.error;
 
   await removeTimeoutJob(deps, offerId);
-  await publishAccepted(deps, {
-    orderId: outcome.orderId,
-    riderId,
-    offerId,
-    deliveryId: outcome.deliveryId,
-  });
+  // Publish the staged offer.accepted + rider.assigned events (relay in the
+  // server, immediate drain in tests). Failures never fail the accept.
+  await notifyOutbox({ db: deps.db, redis: deps.redis, onError: deps.onError });
   return { order_id: outcome.orderId, rider_id: riderId, delivery_id: outcome.deliveryId };
 }

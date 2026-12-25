@@ -20,6 +20,7 @@ import { etaThrottleKey } from "../../src/modules/riders/locationService.js";
 import {
   AVG_SPEED_KMH,
   BATCH_STOP_PENALTY_SEC,
+  estimateEtaBreakdown,
   estimateEtaSeconds,
   HANDOFF_BUFFER_SEC,
   haversineMeters,
@@ -78,10 +79,21 @@ describe("haversineMeters", () => {
 });
 
 describe("estimateEtaSeconds", () => {
-  it("uses prep buffer before pickup", () => {
-    // Rider 1 km from the restaurant: 1000 / 5 m/s = 200 s + 240 = 440.
+  it("uses the decomposed JIT stitcher before pickup", () => {
+    // Rider 1 km from the restaurant: FM = 1000 / 5 m/s = 200 s, so the
+    // restaurant prep (240 s) dominates: max(0 + 200, 240) = 240. Then the
+    // last mile: restaurant -> customer 2474 m / 5 = 495 s + 120 handoff = 615.
+    // Total = 240 + 615 = 855.
     const rider = { lat: restaurant.lat + ONE_KM, lng: restaurant.lng };
-    expect(estimateEtaSeconds({ order: order(), rider, restaurant, customer, now })).toBe(440);
+    expect(estimateEtaSeconds({ order: order(), rider, restaurant, customer, now })).toBe(855);
+    expect(estimateEtaBreakdown({ order: order(), rider, restaurant, customer, now })).toMatchObject({
+      o2a_seconds: 0,
+      fm_seconds: 200,
+      wt_seconds: 40,
+      lm_seconds: 615,
+      total_seconds: 855,
+      source: "haversine",
+    });
   });
 
   it("uses handoff buffer after pickup and adds the batch penalty", () => {
@@ -283,7 +295,7 @@ describe("live updates on rider ping", () => {
         lat: RESTAURANT_LAT + ONE_KM,
         lng: RESTAURANT_LNG,
       });
-      expect(messages[1].data).toMatchObject({ order_id: orderId, eta_seconds: 440 });
+      expect(messages[1].data).toMatchObject({ order_id: orderId, eta_seconds: 855 });
 
       // The throttle key was claimed for this order with the 5 s window.
       const ttl = await app.redis.ttl(etaThrottleKey(orderId));

@@ -10,6 +10,12 @@ import { createDispatchWorker } from "./modules/dispatch/worker.js";
 import { createOfferTimeoutWorker } from "./modules/dispatch/timeoutService.js";
 import { startDispatchReconciler } from "./modules/dispatch/reconciler.js";
 import { setDispatchOnReady } from "./modules/orders/statusService.js";
+import {
+  OutboxRelay,
+  publishOutboxEvent,
+  setActiveOutboxRelay,
+} from "./modules/outbox/outbox.js";
+import { osrmConfigFrom } from "./modules/tracking/osrm.js";
 
 const config = loadConfig(process.env);
 // The queues are created first so the app's accept route can remove an
@@ -35,6 +41,14 @@ const dispatchWorker = createDispatchWorker({
   offerTimeoutQueue,
   offerTimeoutMs: config.offerTimeoutMs,
   redisUrl: config.redisUrl,
+  initialRadiusKm: config.dispatchInitialRadiusKm,
+  maxRadiusKm: config.dispatchMaxRadiusKm,
+  radiusStepKm: config.dispatchRadiusStepKm,
+  h3Resolution: config.h3Resolution,
+  h3SurgeAlpha: config.h3SurgeAlpha,
+  osrm: osrmConfigFrom(config),
+  returningLookaheadSec: config.returningLookaheadSec,
+  returningMaxKm: config.returningMaxKm,
   onError: (error) => app.log.error({ err: error }, "dispatch worker error"),
 });
 
@@ -48,12 +62,32 @@ const offerTimeoutWorker = createOfferTimeoutWorker({
   onError: (error) => app.log.error({ err: error }, "offer timeout worker error"),
 });
 
-// The READY handler only enqueues. It never throws: the READY change is
-// already committed, so a failed enqueue is logged and retried by the next
-// READY re-post (the per-order job id dedupes).
-setDispatchOnReady(async (orderId) => {
+// Transactional outbox relay: drains staged events in id order to the order /
+// rider channels and the global ops:live-stream. A READY event also enqueues
+// dispatch, so a Redis blip right after the READY commit cannot strand an order.
+const outboxRelay = new OutboxRelay({
+  db: app.db,
+  intervalMs: config.outboxPollMs,
+  publish: async (topic, payload) => {
+    await publishOutboxEvent(app.redis, topic, payload, (error) =>
+      app.log.error({ err: error }, "outbox publish failed"),
+    );
+    if (topic === "order.ready" && typeof payload.order_id === "string") {
+      await enqueueDispatch(dispatchQueue, payload.order_id);
+    }
+  },
+  onError: (error) => app.log.error({ err: error }, "outbox relay failed"),
+});
+setActiveOutboxRelay(outboxRelay);
+outboxRelay.start();
+
+// The READY handler only enqueues (with the JIT hold delay when present). It
+// never throws: the READY change is already committed, so a failed enqueue is
+// logged and retried by the outbox relay / reconciler (the per-order job id
+// dedupes).
+setDispatchOnReady(async (orderId, delayMs) => {
   try {
-    await enqueueDispatch(dispatchQueue, orderId);
+    await enqueueDispatch(dispatchQueue, orderId, delayMs);
   } catch (error) {
     app.log.error({ err: error, orderId }, "failed to enqueue dispatch");
   }
@@ -71,6 +105,8 @@ const stopDispatchReconciler = startDispatchReconciler({
 /** Stop the workers and the queues before the app's own connections close. */
 async function stopDispatch(): Promise<void> {
   stopDispatchReconciler();
+  outboxRelay.stop();
+  setActiveOutboxRelay(null);
   await offerTimeoutWorker.close();
   await dispatchWorker.close();
   await dispatchQueue.close();

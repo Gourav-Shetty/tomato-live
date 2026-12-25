@@ -3,6 +3,7 @@ import type { Queue } from "bullmq";
 import { requireRole } from "../../auth/guards.js";
 import { AppError } from "../../errors.js";
 import type { OfferTimeoutJobData } from "../dispatch/queue.js";
+import type { OsrmConfig } from "../tracking/osrm.js";
 import { acceptOffer } from "./acceptService.js";
 import {
   parseCoordinates,
@@ -18,6 +19,10 @@ export type RiderRoutesOptions = {
   offerTimeoutQueue?: Queue<OfferTimeoutJobData>;
   /** Presence window for location pings; defaults to 60 s inside recordPing. */
   presenceTtlSec?: number;
+  /** H3 resolution for the hex spatial index; defaults to 8. */
+  h3Resolution?: number;
+  /** Optional OSRM road-network ETA config for live tracking. */
+  osrm?: OsrmConfig;
 };
 
 const UUID_PATTERN =
@@ -111,7 +116,15 @@ export async function riderRoutes(
       // source of truth for liveness and the hot path stays one pipeline round
       // trip (the brief makes the Postgres update optional).
       const now = new Date();
-      await recordPing(app.redis, request.params.id, lat, lng, now, opts.presenceTtlSec);
+      await recordPing(
+        app.redis,
+        request.params.id,
+        lat,
+        lng,
+        now,
+        opts.presenceTtlSec,
+        opts.h3Resolution,
+      );
       // Live tracking is a fan-out on top of the ping: a failure here (bad
       // query, Redis down) is logged and never turns a recorded ping into 500.
       try {
@@ -119,6 +132,7 @@ export async function riderRoutes(
           {
             db: app.db,
             redis: app.redis,
+            osrm: opts.osrm,
             onError: (error) => request.log.warn({ err: error }, "tracking publish failed"),
           },
           request.params.id,

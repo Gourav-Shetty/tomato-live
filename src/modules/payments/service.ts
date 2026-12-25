@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import type { Pool } from "pg";
 import type { Redis } from "ioredis";
 import { AppError } from "../../errors.js";
-import { publishOrderEvent } from "../tracking/pubsub.js";
+import { notifyOutbox, stageEvent } from "../outbox/outbox.js";
+import { appendTimelineEvent } from "../orders/timeline.js";
 import { verifySignature } from "./signature.js";
 
 /** Payment event delivered by the provider webhook. */
@@ -175,6 +176,17 @@ async function applyPaymentSucceeded(
       [orderId],
     );
 
+    // Audit timeline + outbox event in the same transaction as the payment.
+    await appendTimelineEvent(client, orderId, "payment_paid", {
+      provider_event_id: event.id,
+      amount_cents: total_cents,
+    });
+    await stageEvent(client, "payment.paid", `${orderId}:payment.paid`, {
+      order_id: orderId,
+      provider_event_id: event.id,
+      amount_cents: total_cents,
+    });
+
     await client.query("COMMIT");
     return "processed";
   } catch (error) {
@@ -224,18 +236,9 @@ export async function processWebhook(
     return { status: 200, body: { received: true, duplicate: true } };
   }
 
-  // Committed: notify the tracking stream. A lost notification (or no Redis
-  // in a unit context) never changes the response; the payment is durable.
-  if (deps.redis) {
-    await publishOrderEvent(
-      deps.redis,
-      event.data.order_id,
-      {
-        type: "order_paid",
-        data: { order_id: event.data.order_id, payment_status: "paid" },
-      },
-      deps.onError,
-    );
-  }
+  // Committed: publish the staged outbox event to the tracking stream. A lost
+  // notification (or no Redis in a unit context) never changes the response;
+  // the payment is durable.
+  await notifyOutbox({ db: deps.db, redis: deps.redis, onError: deps.onError });
   return { status: 200, body: { received: true } };
 }

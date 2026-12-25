@@ -2,7 +2,8 @@ import { Worker } from "bullmq";
 import type { Queue } from "bullmq";
 import type { Redis } from "ioredis";
 import type { Pool } from "pg";
-import { publishEvent } from "../tracking/pubsub.js";
+import { notifyOutbox, stageEvent } from "../outbox/outbox.js";
+import { appendTimelineEvent } from "../orders/timeline.js";
 import {
   enqueueDispatch,
   OFFER_TIMEOUT_JOB_NAME,
@@ -76,22 +77,41 @@ export async function handleOfferTimeout(
   deps: OfferTimeoutDeps,
   offerId: string,
 ): Promise<OfferTimeoutResult> {
-  const expired = await deps.db.query<ExpiredOffer>(
-    `UPDATE offers SET status = 'expired'
-      WHERE id = $1 AND status = 'pending'
-      RETURNING order_id, rider_id`,
-    [offerId],
-  );
-  if (expired.rowCount !== 1) return "noop";
+  // The guarded UPDATE, the timeline row and the outbox event commit together:
+  // an expired offer can never exist without its audit trail and notification.
+  const client = await deps.db.connect();
+  let expiredRow: ExpiredOffer | null = null;
+  try {
+    await client.query("BEGIN");
+    const expired = await client.query<ExpiredOffer>(
+      `UPDATE offers SET status = 'expired'
+        WHERE id = $1 AND status = 'pending'
+        RETURNING order_id, rider_id`,
+      [offerId],
+    );
+    if (expired.rowCount === 1) {
+      expiredRow = expired.rows[0];
+      await appendTimelineEvent(client, expiredRow.order_id, "offer_expired", {
+        offer_id: offerId,
+        rider_id: expiredRow.rider_id,
+      });
+      await stageEvent(client, "offer.expired", `${expiredRow.order_id}:offer.expired:${offerId}`, {
+        order_id: expiredRow.order_id,
+        offer_id: offerId,
+        rider_id: expiredRow.rider_id,
+      });
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+  if (expiredRow === null) return "noop";
 
-  const { order_id: orderId, rider_id: riderId } = expired.rows[0];
-  await publishEvent(
-    deps.redis,
-    [`order:${orderId}`, `rider:${riderId}`],
-    { type: "offer_expired", order_id: orderId, offer_id: offerId, rider_id: riderId },
-    deps.onError,
-  );
-  await redispatchIfEligible(deps, orderId);
+  await notifyOutbox({ db: deps.db, redis: deps.redis, onError: deps.onError });
+  await redispatchIfEligible(deps, expiredRow.order_id);
   return "expired";
 }
 

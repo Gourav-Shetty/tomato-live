@@ -24,6 +24,7 @@ import {
   closeTestStores,
   createTestStores,
   flushTestRedis,
+  indexRider,
   testRedisUrl,
   type TestStores,
 } from "../helpers/stores.js";
@@ -83,10 +84,7 @@ async function makeRider(opts: {
     [userId, opts.capacity ?? 2, online ? "available" : "offline"],
   );
   const riderId = res.rows[0].id;
-  await redis.geoadd("riders:geo", opts.lng, opts.lat, riderId);
-  if (online) {
-    await redis.set(`riders:online:${riderId}`, String(Date.now()), "EX", 60);
-  }
+  await indexRider(redis, riderId, opts.lat, opts.lng, online);
   return riderId;
 }
 

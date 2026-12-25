@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Pool } from "pg";
@@ -111,12 +112,16 @@ afterAll(async () => {
 
 describe("migration runner", () => {
   it("applies every migration once and records it", async () => {
-    expect(applied).toEqual(["001_init.sql"]);
+    const expected = readdirSync(MIGRATIONS_DIR)
+      .filter((name) => name.endsWith(".sql"))
+      .sort();
+    expect(expected.length).toBeGreaterThanOrEqual(7);
+    expect(applied).toEqual(expected);
 
     const rows = await pool.query<{ name: string }>(
       "SELECT name FROM schema_migrations ORDER BY name",
     );
-    expect(rows.rows.map((row) => row.name)).toEqual(["001_init.sql"]);
+    expect(rows.rows.map((row) => row.name)).toEqual(expected);
   });
 
   it("is idempotent: a second run applies nothing", async () => {

@@ -1,9 +1,17 @@
 import type { Redis } from "ioredis";
 import type { Pool } from "pg";
 import { AppError } from "../../errors.js";
+import {
+  DEFAULT_H3_RESOLUTION,
+  h3CellFor,
+  h3RidersKey,
+  queueH3Supply,
+  riderH3Key,
+} from "../dispatch/h3.js";
 import { queueRiderSupply } from "../dispatch/surge.js";
 import type { OrderRow } from "../orders/serializer.js";
-import { estimateEtaSeconds, type LatLng } from "../tracking/eta.js";
+import type { LatLng } from "../tracking/eta.js";
+import { estimateEtaWithOsrm, OSRM_DISABLED, type OsrmConfig } from "../tracking/osrm.js";
 import { publishOrderEvent } from "../tracking/pubsub.js";
 import {
   GEO_MAX_LAT,
@@ -49,8 +57,10 @@ export function parseCoordinates(body: LocationBody): { lat: number; lng: number
 
 /**
  * Record one rider ping in a single pipeline: its GEO position, a presence key
- * with the presence TTL, and its last-ping score. One round trip on the hot
- * path. `ttlSec` comes from `PRESENCE_TTL_SEC`; 60 s is the default.
+ * with the presence TTL, its last-ping score, and its H3 cell membership
+ * (moving it out of the previous cell when it crossed a hex boundary). One
+ * round trip on the hot path after the previous-cell lookup. `ttlSec` comes
+ * from `PRESENCE_TTL_SEC`; 60 s is the default.
  */
 export async function recordPing(
   redis: Redis,
@@ -59,19 +69,29 @@ export async function recordPing(
   lng: number,
   now: Date,
   ttlSec: number = PRESENCE_TTL_SEC,
+  h3Resolution: number = DEFAULT_H3_RESOLUTION,
 ): Promise<void> {
   const at = now.getTime();
   // Redis GEO only indexes latitudes within the Web-Mercator limit; a ping at
   // the poles is still a valid ping, so clamp just the index value.
   const geoLat = Math.max(-GEO_MAX_LAT, Math.min(GEO_MAX_LAT, lat));
+  const cell = h3CellFor({ lat, lng }, h3Resolution);
+  const previousCell = await redis.get(riderH3Key(riderId));
+
   const pipeline = redis
     .pipeline()
     // GEOADD takes longitude before latitude.
     .geoadd(RIDERS_GEO_KEY, lng, geoLat, riderId)
     .set(onlineKey(riderId), String(at), "EX", ttlSec)
-    .zadd(RIDERS_LAST_PING_KEY, at, riderId);
-  // The ping is also the surge supply signal for the rider's grid cell.
+    .zadd(RIDERS_LAST_PING_KEY, at, riderId)
+    .set(riderH3Key(riderId), cell);
+  if (previousCell !== null && previousCell !== cell) {
+    pipeline.zrem(h3RidersKey(previousCell), riderId);
+  }
+  // The ping is also the surge supply signal for the rider's grid cell and its
+  // H3 hexagon (the spatial brain dispatch expands rings over).
   queueRiderSupply(pipeline, { lat, lng }, riderId, now);
+  queueH3Supply(pipeline, cell, riderId, now, ttlSec);
   const results = await pipeline.exec();
 
   if (results) {
@@ -93,6 +113,8 @@ export function etaThrottleKey(orderId: string): string {
 export type LiveTrackingDeps = {
   db: Pool;
   redis: Redis;
+  /** Optional OSRM road-network ETA; disabled (haversine) when omitted. */
+  osrm?: OsrmConfig;
   /** Receives publish failures; they never fail the ping. */
   onError?: (error: unknown) => void;
 };
@@ -154,7 +176,10 @@ export async function publishLiveTracking(
         : restaurant;
     // Every extra delivery in the same batch is one more stop to make.
     const batchStops = Math.max(0, row.batch_size - 1);
-    const eta = estimateEtaSeconds({ order: row, rider, restaurant, customer, now, batchStops });
+    const { eta_seconds: eta, breakdown } = await estimateEtaWithOsrm(
+      { redis: deps.redis, osrm: deps.osrm ?? OSRM_DISABLED },
+      { order: row, rider, restaurant, customer, now, batchStops },
+    );
 
     await publishOrderEvent(
       deps.redis,
@@ -169,7 +194,7 @@ export async function publishLiveTracking(
       await publishOrderEvent(
         deps.redis,
         row.id,
-        { type: "eta", data: { order_id: row.id, eta_seconds: eta, at } },
+        { type: "eta", data: { order_id: row.id, eta_seconds: eta, eta_breakdown: breakdown, at } },
         deps.onError,
       );
     }

@@ -16,6 +16,7 @@ import { orderRoutes } from "./modules/orders/routes.js";
 import { paymentRoutes } from "./modules/payments/routes.js";
 import { riderRoutes } from "./modules/riders/routes.js";
 import { supportRoutes } from "./modules/support/routes.js";
+import { osrmConfigFrom } from "./modules/tracking/osrm.js";
 import { AppError, errorHandler, notFoundHandler, registerOpenApi } from "./errors.js";
 
 /** External resources the app routes may need, supplied by the server or tests. */
@@ -30,6 +31,8 @@ declare module "fastify" {
     db: Pool;
     /** Redis client owned by this app instance; closed with the app. */
     redis: Redis;
+    /** Validated runtime configuration for this app instance. */
+    config: Config;
   }
 }
 
@@ -44,6 +47,7 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
 
   const db = createPool(config.databaseUrl);
   app.decorate("db", db);
+  app.decorate("config", config);
   // Connecting is not awaited: an unreachable Redis must not stop the app from
   // starting or answering health checks. Errors are logged, not thrown.
   const redis = createRedis(config.redisUrl, (error) => {
@@ -93,6 +97,8 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
     prefix: "/api/riders",
     offerTimeoutQueue: deps.offerTimeoutQueue,
     presenceTtlSec: config.presenceTtlSec,
+    h3Resolution: config.h3Resolution,
+    osrm: osrmConfigFrom(config),
   });
   await app.register(paymentRoutes, {
     prefix: "/api/payments",

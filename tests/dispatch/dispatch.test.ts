@@ -25,6 +25,7 @@ import {
   startDispatchReconciler,
 } from "../../src/modules/dispatch/reconciler.js";
 import { processDispatchJob } from "../../src/modules/dispatch/worker.js";
+import { indexRider } from "../helpers/stores.js";
 
 /**
  * Dispatch integration test.
@@ -128,10 +129,7 @@ async function makeRider(opts: {
     [userId, opts.capacity ?? 2, opts.online ? "available" : "offline"],
   );
   const riderId = res.rows[0].id;
-  await redis.geoadd("riders:geo", opts.lng, opts.lat, riderId);
-  if (opts.online) {
-    await redis.set(`riders:online:${riderId}`, String(Date.now()), "EX", 60);
-  }
+  await indexRider(redis, riderId, opts.lat, opts.lng, opts.online);
   return riderId;
 }
 

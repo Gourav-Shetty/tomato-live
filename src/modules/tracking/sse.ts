@@ -7,11 +7,11 @@ import type { OrderJson, OrderRow } from "../orders/serializer.js";
 import { onlineKey, RIDERS_GEO_KEY, RIDERS_LAST_PING_KEY } from "../riders/presence.js";
 import {
   AVG_SPEED_KMH,
-  estimateEtaSeconds,
   HANDOFF_BUFFER_SEC,
   haversineMeters,
   PREP_BUFFER_SEC,
 } from "./eta.js";
+import { estimateEtaWithOsrm, osrmConfigFrom } from "./osrm.js";
 import { orderChannel, type TrackingEvent } from "./pubsub.js";
 
 /**
@@ -169,6 +169,7 @@ export async function buildSnapshot(
       : null;
 
   let etaSeconds: number | null = null;
+  let etaBreakdown: unknown = null;
   if (row !== undefined) {
     const restaurant: Point = { lat: row.restaurant_lat, lng: row.restaurant_lng };
     // Delivery coordinates are set on creation; fall back to the restaurant
@@ -177,17 +178,28 @@ export async function buildSnapshot(
       row.delivery_lat !== null && row.delivery_lng !== null
         ? { lat: row.delivery_lat, lng: row.delivery_lng }
         : restaurant;
-    etaSeconds = estimateEtaSeconds({
-      order: row,
-      rider: riderPoint,
-      restaurant,
-      customer,
-      now: new Date(),
-      batchStops: Math.max(0, row.batch_size - 1),
-    });
+    const estimate = await estimateEtaWithOsrm(
+      { redis: app.redis, osrm: osrmConfigFrom(app.config) },
+      {
+        order: row,
+        rider: riderPoint,
+        restaurant,
+        customer,
+        now: new Date(),
+        batchStops: Math.max(0, row.batch_size - 1),
+      },
+    );
+    etaSeconds = estimate.eta_seconds;
+    etaBreakdown = estimate.breakdown;
   }
 
-  return { order_id: order.id, status: order.status, rider, eta_seconds: etaSeconds };
+  return {
+    order_id: order.id,
+    status: order.status,
+    rider,
+    eta_seconds: etaSeconds,
+    eta_breakdown: etaBreakdown,
+  };
 }
 
 /** Headers every SSE proxy needs to see to stop buffering the stream. */
