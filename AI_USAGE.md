@@ -42,6 +42,34 @@ the default deployment does not set it.
   (`npm test`, the simulator summary, the smoke run), and the final deployment
   smoke check is run against the live URL.
 
+## Autonomous Ops Edition (second build pass)
+
+The owner asked for the "No-Shortcuts" upgrade on top of the finished backend:
+H3 hexagonal spatial brain, JIT dispatch hold, OSRM decomposed ETA, a
+transactional outbox, zombie-rider dead-man switch, geo-fenced proof of
+delivery, HITL approvals, a grounded Ops & Triage agent, a Bengaluru city
+simulator with chaos endpoints, and the `/ops` God-View dashboard. The plan
+for that pass is [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md).
+
+- The coding agent implemented the five milestones in order (event backbone →
+  H3/JIT/OSRM → self-healing → agentic AI → simulator + `/ops`), running
+  `tsc` and the full vitest suite after each milestone and committing per
+  milestone.
+- New tests were written alongside each feature: timeline pagination, outbox
+  ordering/failure/lock, H3 surge and k-ring ranking, decomposed ETA and OSRM
+  fallback, zombie revocation and at-risk triage, geo-fenced proof, HITL
+  approvals, the payment test hook, parallel diagnosis, the ops agent's
+  guardrails, the chaos endpoints and the `/ops` state/stream.
+- Local end-to-end verification found one real bug in the new zombie flow: a
+  cancelled delivery row blocked re-assignment because `deliveries_order_unique`
+  covered cancelled rows too. Fixed with migration
+  `008_deliveries_unique_active.sql` (partial unique index excluding
+  `cancelled`) and a regression test; the 20-order simulator run then passed
+  with `ok: true`, 20/20 assigned, 0 rejected accepts, 0 double assignments.
+- The runtime Ops agent is deterministic: a keyword planner selects real read
+  tools and guardrailed action tools; every guardrail is code, and every tool
+  call is appended to the order timeline. No LLM is required at runtime.
+
 ## What is deliberately not AI's
 
 Secrets, the Railway project, the public GitHub repository, and the final

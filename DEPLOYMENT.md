@@ -61,10 +61,21 @@ the other services, which are easiest to type in the dashboard:
 | `PUBLIC_BASE_URL` | `https://<app>.up.railway.app` once the domain exists (reserved for clients; the server does not read it today) |
 | `OFFER_TIMEOUT_MS` | optional, default `30000` |
 | `RATE_LIMIT_GLOBAL_MAX` / `RATE_LIMIT_WINDOW_MS` | optional, defaults `1000` / `60000`; the limiter is keyed per authenticated user, so the simulator and the grader fit |
+| `SIM_ENABLED` | optional, default `true` (city simulator + chaos endpoints + `/ops` God-View) |
+| `OPS_UI_ENABLED` | optional, default `true` (serves `/ops`) |
+| `TEST_HOOKS` | optional, default `false`; set `true` only if you want `POST /api/eval/payments/simulate` (refused when `NODE_ENV=production`, so leave it off on Railway) |
+| `H3_RESOLUTION` / `H3_SURGE_ALPHA` | optional, defaults `8` / `0.5` |
+| `JIT_ENABLED` | optional, default `true` |
+| `OSRM_URL` | optional, empty = haversine ETA; set an OSRM base URL for road-network ETA |
+| `DELIVERY_GEO_ENFORCE` | optional, default `false` (proof recorded, not enforced) |
 
 Eval riders returned by `POST /api/eval/actors` have a profile but no position
 or presence yet: `POST /api/riders/:id/location` for each rider (the simulator
 and smoke script do this) before dispatch can offer them an order.
+
+The `/ops` God-View is served at `https://<app>.up.railway.app/ops` (sign in
+with `admin@tomato.test` / `Admin123!` after `npm run seed`). The simulator and
+chaos endpoints live under `/api/sim/*` (admin token required).
 
 ### 5. Deploy
 

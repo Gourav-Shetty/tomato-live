@@ -207,3 +207,50 @@ These are the only things that genuinely require owner input — everything else
 4. **Submission links** — owner must submit via the AccioJob portal before 27 Dec 23:59 IST.
 
 Everything else — code, architecture, tests, docs, the rate-limit fix so the grader's 100-rider simulator isn't throttled, the delivery lifecycle so rider capacity releases — is finished and green on `main`.
+
+---
+
+## 8. Autonomous Ops Edition (second build pass)
+
+On 26 Dec the owner asked for the "No-Shortcuts" upgrade on top of the finished
+backend. It is implemented, tested and committed on `main`. The plan is
+[`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md).
+
+### What was added
+
+| Milestone | What | Where |
+|---|---|---|
+| M0 | `h3-js` dependency, config knobs, migrations 002–008 | `src/config.ts`, `src/db/migrations/` |
+| M1 | Order timeline (`GET /api/orders/:id/timeline`) + transactional outbox relay → `ops:live-stream` | `src/modules/orders/timeline.ts`, `src/modules/outbox/outbox.ts` |
+| M2 | H3 res-8 rider/demand indexing, live hex surge, k-ring candidate expansion, returning-rider lookahead, OSRM decomposed ETA, JIT hold (`promised_at`) | `src/modules/dispatch/h3.ts`, `dispatchService.ts`, `src/modules/tracking/osrm.ts`, `eta.ts` |
+| M3 | Zombie-rider dead-man switch, geo-fenced `delivery_proofs` (`GET /api/orders/:id/proof`), HITL `approvals` (`/api/ops/approvals*`), payment test hook (`/api/eval/payments/simulate`), `scripts/seed-e2e.ts` | `src/modules/riders/zombieSweeper.ts`, `src/modules/orders/proof.ts`, `src/modules/approvals/manager.ts` |
+| M4 | Parallel 7-leg diagnosis (`POST /api/ops/diagnose`) + grounded Ops agent (`POST /api/ops/agent`) with guardrailed actions | `src/modules/ops/diagnose.ts`, `agent.ts` |
+| M5 | Bengaluru city simulator + 4 chaos endpoints (`/api/sim/*`), `/ops` God-View page, `/api/ops/state`, `/api/ops/stream` | `src/modules/sim/citySimulator.ts`, `public/ops.html`, `src/modules/ops/opsView.ts` |
+
+### How to demo it
+
+1. `npm run migrate` (applies 002–008) and `npm run seed`.
+2. `npm run dev` (or `npm run build; npm start`).
+3. Open `http://localhost:3000/ops`, sign in as `admin@tomato.test` / `Admin123!`.
+4. Click **Start City Sim** (20 riders, 40 orders), then the chaos buttons:
+   50-Rider Race, Kill Rider GPS, Rain Surge, Spoof Far Delivery.
+5. The AI Copilot tab asks `/api/ops/agent`; HITL tab lists pending approvals.
+
+### Verification at handover
+
+- `npm test`: 38 files, 381 tests passing.
+- `scripts/smoke.ts`: 12/12 PASS against a local server.
+- `scripts/simulate.ts --orders 20 --riders 10 --duration 15`: `ok: true`,
+  20/20 assigned, 0 rejected accepts, 0 double assignments, 0 capacity violations.
+- `/ops` page served (27 KB), `/api/ops/state` returns 19 H3 hexes and
+  invariants `{double_assignments: 0, capacity_violations: 0, ok: true}`.
+- Chaos verified live: race-accept 1×200 / 49×409 / PASS; rain surge 1.5x →
+  2.5x; kill-rider-gps revoked; spoof-far-delivery 409 GEO_MISMATCH at 1223 m.
+
+### Note for deployment
+
+The new env vars all have safe defaults (see `.env.example`). On Railway set
+`EVAL_MODE=true`, `WEBHOOK_SECRET=whsec_aiopen_r2_test`, a real `JWT_SECRET`;
+`SIM_ENABLED` and `OPS_UI_ENABLED` default to `true` so `/ops` and the chaos
+endpoints work out of the box. `TEST_HOOKS` must stay off in production (the
+config refuses it).

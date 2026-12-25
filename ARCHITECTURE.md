@@ -1,10 +1,19 @@
 # Architecture
 
 Tomato Live is one TypeScript/Fastify deployable with clear modules, backed by
-Postgres (source of truth for orders, offers, deliveries, payments) and Redis
-(GEO rider index, presence TTLs, BullMQ queues, offer-timeout delay jobs,
-pub/sub for SSE). Correctness of dispatch lives in Postgres constraints and row
-locks, never in timing.
+Postgres (source of truth for orders, offers, deliveries, payments, timeline,
+outbox, proofs, approvals, incidents) and Redis (GEO rider index, H3 hex
+cells, presence TTLs, BullMQ queues, offer-timeout delay jobs, pub/sub for SSE
+and the global `ops:live-stream`). Correctness of dispatch lives in Postgres
+constraints and row locks, never in timing.
+
+The **Autonomous Ops Edition** layers on top of the same deployable: an H3
+hexagonal spatial brain, JIT dispatch hold, OSRM road ETA, a transactional
+outbox, a zombie-rider dead-man switch, geo-fenced proof of delivery, HITL
+approvals, a grounded Ops & Triage agent, a Bengaluru city simulator with
+chaos endpoints, and the `/ops` God-View dashboard. Everything is additive:
+the contract endpoints, error envelope, money in paise, JWT roles, rate
+limits, SSE event names and invariants I1–I5 are unchanged.
 
 ```
                         ┌──────────────────────────────────────────┐
@@ -36,54 +45,154 @@ locks, never in timing.
 ```
 
 On the Railway Free plan the app is one service; `src/server.ts` starts the
-API, the dispatch worker, the offer-timeout worker, the offline sweeper and the
-dispatch reconciler in one process (BullMQ workers use their own Redis
-connections, as a blocking connection must not be the app's normal client).
+API, the dispatch worker, the offer-timeout worker, the offline sweeper, the
+zombie-rider dead-man switch, the transactional outbox relay and the dispatch
+reconciler in one process (BullMQ workers use their own Redis connections, as
+a blocking connection must not be the app's normal client).
 
 ## Module layout
 
 ```
 src/
-  server.ts            process bootstrap: app + workers + shutdown
-  app.ts               Fastify factory: plugins, routes, rate limits
+  server.ts            process bootstrap: app + workers + sweepers + outbox relay + shutdown
+  app.ts               Fastify factory: plugins, routes, rate limits, /ops page
   config.ts            zod env schema and defaults
   errors.ts            AppError + the one error envelope + OpenAPI
   auth/                JWT, scrypt passwords, role guards
-  db/                  pg pool, migration runner, SQL migrations
+  db/                  pg pool, migration runner, SQL migrations (001-008)
   redis/               ioredis client factory and closer
   modules/
-    orders/            create/get/status, state machine, serializer, idempotency
-    riders/            location ingest, presence, offers list, accept, offline sweep
-    dispatch/          queues, worker, algorithm, timeout, reconciler, surge
-    tracking/          SSE gateway, ETA model, pub/sub
-    payments/          signature verification, idempotent processing
+    orders/            create/get/status, state machine, serializer, idempotency,
+                       timeline, proof of delivery
+    riders/            location ingest (GEO + H3 + track), presence, offers list,
+                       accept, offline sweep, zombie dead-man switch
+    dispatch/          queues, worker, algorithm, timeout, reconciler, H3 hex brain,
+                       surge, OSRM scoring, JIT hold, returning lookahead
+    tracking/          SSE gateway, decomposed ETA, OSRM provider, pub/sub
+    payments/          signature verification, idempotent processing, test hook
     support/           intent → tools → grounded answer, delay classifier
-    eval/              actor factory (env-gated)
-    admin/             ops diagnostics
+    outbox/            transactional outbox: stage, relay, publish to ops stream
+    approvals/         HITL force-cancel tickets: Redis lock, optimistic check, audit
+    ops/               parallel diagnosis, grounded agent, /ops state + SSE stream
+    sim/               Bengaluru city simulator + chaos endpoints
+    eval/              actor factory + payment simulate hook (env-gated)
+    admin/             ops diagnostics, approvals, diagnose, agent routes
+public/ops.html        single-page God-View dashboard (Leaflet + h3-js + SSE)
 ```
 
 ## Data model (Postgres)
 
-All ids are UUIDs; money is integer paise (`*_cents`). `001_init.sql` is the
-whole schema.
+All ids are UUIDs; money is integer paise (`*_cents`). Migrations are numbered
+SQL files in `src/db/migrations/` (001–008), applied in order by
+`npm run migrate`.
 
 | Table | Holds | Key constraints |
 |---|---|---|
 | `users` | identity + role (`customer`,`restaurant`,`rider`,`admin`) | unique email |
 | `restaurants` | profile, `lat`/`lng` | FK user |
 | `riders` | `capacity` (default 2), `status`, `last_seen_at` | FK user |
-| `orders` | status enum, `payment_status`, `total_cents`, delivery point, `rider_id`, `version` | FK customer/restaurant/rider |
+| `orders` | status enum, `payment_status`, `total_cents`, delivery point, `rider_id`, `version`, `promised_at`, `at_risk`, `jit_hold_until` | FK customer/restaurant/rider |
 | `order_items` | line items, `unit_price_cents` | FK order |
 | `order_events` | audit of every transition (`from`, `to`, actor) | FK order/user |
 | `offers` | one rider offer, `expires_at` | **partial unique `one_pending_offer_per_order` (I1)**, index `(rider_id,status)` |
-| `deliveries` | rider's active work, batch group | **unique `order_id`**, index `(rider_id,status)` |
+| `deliveries` | rider's active work, batch group | **partial unique `order_id` WHERE status <> 'cancelled'`**, index `(rider_id,status)` |
 | `payments` | provider event id, amount | **unique `provider_event_id`** |
 | `webhook_events` | processed provider events (replay guard) | **unique `provider_event_id`** |
 | `idempotency_keys` | stored response per `(user,key,endpoint)` | **unique `(user_id,key,endpoint)`** |
+| `order_timeline_events` | sequenced audit trail per order (`kind`, `payload`) | unique `(order_id, sequence)`, cursor index |
+| `outbox_events` | staged events awaiting relay (`topic`, `payload`, `published_at`) | unique `event_id`, partial index on unpublished id |
+| `delivery_proofs` | rider position at DELIVERED, `geo_match`, `distance_m`, `flags` | FK order/rider |
+| `approvals` | HITL force-cancel tickets (`before_state`, `after_state`, `expires_at`) | text PK `apr_…` |
+| `incidents` | zombie-rider / at-risk incidents | FK order/rider |
+| `sla_credits` | idempotent SLA delay credits | PK `order_id` |
 
-The four unique indexes are the idempotency guards: one delivery (and rider)
+The unique indexes are the idempotency guards: one live delivery (and rider)
 per order, one payment effect per provider event, one processed webhook per
-event, one stored response per idempotency key.
+event, one stored response per idempotency key, one pending offer per order.
+
+## The H3 spatial brain
+
+Riders and orders are indexed in H3 hexagons (resolution 8 by default, ~460 m
+across). On every ping `recordPing` writes, in one Redis pipeline: the GEO
+position, the presence TTL key, the last-ping score, the rider's H3 cell
+membership (`rider:h3:<id>` + `h3:cell:<cell>:riders` ZSET, moving the rider
+out of the previous cell when it crossed a hex boundary), the legacy grid
+surge supply, and a capped position history (`rider:track:<id>`).
+
+- **Surge** is a live O(1) ratio: demand (orders in the cell + ring-1
+  neighbours, last 5 minutes) over supply (online riders in the same ring),
+  `clamp(1 + alpha * demand / max(supply, 1), 1, 2.5)`, cached 30 s.
+- **Candidate search** expands outward by H3 rings: `gridDisk(origin, k)` for
+  `k = ceil(radius / ringRadiusKm)` as the radius grows from
+  `DISPATCH_INITIAL_RADIUS_KM` to `DISPATCH_MAX_RADIUS_KM` in
+  `DISPATCH_RADIUS_STEP_KM` steps, filtered by exact haversine distance.
+- **Ranking** is `distance / surge` per candidate cell (memoized per cell,
+  resolved concurrently). With `OSRM_URL` set, the distance is the OSRM road
+  duration converted to a distance-equivalent; any OSRM failure falls back to
+  haversine.
+- **Almost-free lookahead:** before the ring search, a rider who has picked up
+  food and is within `RETURNING_LOOKAHEAD_SEC` of finishing a drop-off within
+  `RETURNING_MAX_KM` of the new restaurant is offered first.
+- **JIT hold:** when a READY order has `promised_at`, dispatch is delayed by
+  `promised_at - now - (first-mile + O2A)` so the rider arrives as the food is
+  packed.
+
+## Event backbone: timeline + outbox
+
+Every state change appends a sequenced row to `order_timeline_events` and
+stages its event in `outbox_events` inside the same Postgres transaction, so
+neither the audit trail nor the notification can drift from the committed
+state. The `OutboxRelay` drains unpublished rows in id order under a
+transaction-scoped advisory lock and publishes them to the per-order /
+per-rider channels and the global `ops:live-stream`. A publish failure records
+`attempts`/`last_error` and stops the batch (no overtaking); the next drain
+retries from the failed row. Tests without a relay drain immediately after
+commit, so events still arrive synchronously.
+
+## Self-healing & safety
+
+- **Zombie-rider dead-man switch** (`src/modules/riders/zombieSweeper.ts`):
+  every `ZOMBIE_SWEEP_MS`, active deliveries whose rider's presence key
+  expired are healed. Pre-pickup (ACCEPTED/READY): the assignment is revoked in
+  one transaction (order rider cleared, delivery cancelled, pending offers
+  cancelled), the timeline records `zombie_rider_revoked`, and a READY order is
+  re-dispatched (the dead rider is excluded by the offer history). Post-pickup
+  (PICKED_UP): the order is flagged `at_risk`, an incident is opened, the
+  customer's SSE stream gets `order_at_risk`, and a HITL force-cancel ticket is
+  proposed.
+- **Geo-fenced proof of delivery** (`src/modules/orders/proof.ts`): on
+  DELIVERED the rider's last Redis ping is compared with the drop-off and a
+  proof row is written in the same transaction. `DELIVERY_GEO_ENFORCE=true`
+  rejects a mismatch with `409 GEO_MISMATCH` unless `override: true`.
+- **HITL approvals** (`src/modules/approvals/manager.ts`): a force-cancel of a
+  READY/PICKED_UP order is a ticket; confirmation takes a per-ticket Redis lock
+  (`SET NX PX`, Lua compare-and-delete), re-checks the order state
+  (optimistic concurrency), executes once through the normal state machine,
+  and appends a token-free JSONL audit line.
+- **Ops agent** (`src/modules/ops/agent.ts`): deterministic keyword planner →
+  read tools (`diagnoseOrderHealth`, `getOrderTimeline`, `getRiderTelemetry`,
+  `getZoneSurgeStats`, `getOfferCascadeHistory`) and guardrailed action tools
+  (`triggerStalledRiderRedispatch`, `issueSlaDelayCredit`,
+  `proposeOpsHitlAction`). Every guardrail is code: the action refuses and
+  changes nothing when its condition is not met. Every tool call is appended to
+  the order timeline as `ai_tool_call`.
+- **Parallel diagnosis** (`src/modules/ops/diagnose.ts`): seven read-only legs
+  fan out with `Promise.allSettled`; four mandatory (order, rider, dispatch,
+  payment) and three degradable (eta, restaurant_load, rider_ping_age), with
+  per-leg timings and a deterministic summary.
+
+## The /ops God-View and city simulator
+
+`GET /ops` serves a single static HTML page (Leaflet + h3-js + vanilla JS).
+It polls `GET /api/ops/state` (H3 hex surge, riders, orders, live invariants)
+every 3 s and listens to `GET /api/ops/stream` (SSE of `ops:live-stream`).
+The simulator (`src/modules/sim/citySimulator.ts`) spawns virtual riders that
+move around real Bengaluru waypoints and ping the real Redis/H3 pipeline, and
+creates paid orders that flow through the real state machine and dispatch
+loop. Four chaos endpoints prove the invariants on demand: 50 concurrent
+accepts on one offer (1 winner, 49 × 409), silencing a rider mid-order (the
+dead-man switch heals it), flooding one H3 cell with orders (surge rises), and
+attempting a far DELIVERED (409 GEO_MISMATCH).
 
 ## Dispatch invariants
 
@@ -168,6 +277,28 @@ in one Postgres transaction.
 - **Surge is a hint.** Cell demand/supply only reorders candidates and adds a
   display multiplier; a failed surge read falls back to 1 and never fails an
   order.
+- **H3 rings instead of one radius circle.** `gridDisk` gives O(cells) candidate
+  lookup and a natural ring expansion; the exact haversine filter inside
+  `pickRider` removes the hexagon approximation error. The legacy grid-cell
+  surge module stays for the existing `surge` field and tests.
+- **OSRM is optional and fail-open.** With `OSRM_URL` empty (the default) the
+  ETA is straight-line haversine; when set, road durations replace the FM/LM
+  travel legs, cached in Redis and deduped in flight. Any OSRM failure falls
+  back to haversine - the ETA never fails because a routing server is slow.
+- **Outbox is at-least-once.** A crash after publish but before
+  `published_at` re-publishes on the next drain; deterministic `event_id`s and
+  idempotent consumers make that safe. A permanently failing event blocks the
+  batch (ordering over availability), which is acceptable at this scale.
+- **JIT hold is opt-in per order.** Only orders with `promised_at` are held;
+  everything else dispatches immediately. The reconciler skips orders whose
+  delayed job is live.
+- **Zombie recovery is conservative post-pickup.** Pre-pickup the system
+  self-heals automatically; once the rider has the food, nothing is
+  auto-cancelled - the order is flagged, the customer is warned, and a human
+  confirms the force-cancel through HITL.
+- **A cancelled delivery does not block re-assignment.** `deliveries_order_unique`
+  is a partial unique index excluding `cancelled` rows, so a revoked
+  assignment can be replaced while "one live delivery per order" still holds.
 
 ## Scaling notes: location writes
 
