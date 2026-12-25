@@ -8,6 +8,7 @@ import {
   type DispatchJobData,
   type OfferTimeoutJobData,
 } from "../../src/modules/dispatch/queue.js";
+import { acceptOffer } from "../../src/modules/riders/acceptService.js";
 import { sweepZombieRiders, type ZombieSweeperDeps } from "../../src/modules/riders/zombieSweeper.js";
 import {
   closeTestStores,
@@ -149,11 +150,22 @@ describe("sweepZombieRiders", () => {
     // The READY order was re-enqueued; running dispatch offers it to the
     // healthy rider and never to the zombie (already in its offer history).
     expect(await dispatchOrder(dispatchDeps, orderId)).toBe("offered");
-    const offer = await stores.db.query<{ rider_id: string }>(
-      "SELECT rider_id FROM offers WHERE order_id = $1 AND status = 'pending'",
+    const offer = await stores.db.query<{ id: string; rider_id: string }>(
+      "SELECT id, rider_id FROM offers WHERE order_id = $1 AND status = 'pending'",
       [orderId],
     );
     expect(offer.rows[0].rider_id).toBe(healthy);
+
+    // The cancelled delivery must not block the new assignment: the healthy
+    // rider can accept and a fresh delivery row is created.
+    const accepted = await acceptOffer({ db: stores.db, redis: stores.redis }, healthy, offer.rows[0].id);
+    expect(accepted.rider_id).toBe(healthy);
+    const deliveries = await stores.db.query<{ status: string; rider_id: string }>(
+      "SELECT status, rider_id FROM deliveries WHERE order_id = $1 ORDER BY assigned_at",
+      [orderId],
+    );
+    expect(deliveries.rows.map((row) => row.status)).toEqual(["cancelled", "assigned"]);
+    expect(deliveries.rows[1].rider_id).toBe(healthy);
   });
 
   it("flags a PICKED_UP order at_risk with an incident, SSE warning and HITL ticket", async () => {
@@ -169,10 +181,14 @@ describe("sweepZombieRiders", () => {
     await subscriber.subscribe(`order:${orderId}`);
     try {
       const actions = await sweepZombieRiders(deps);
-      expect(actions).toHaveLength(1);
-      expect(actions[0]).toMatchObject({ kind: "at_risk", orderId, riderId: rider });
-      const action = actions[0] as Extract<(typeof actions)[number], { kind: "at_risk" }>;
-      expect(action.approvalId).toMatch(/^apr_/);
+      // Other tests may leave active deliveries for silent riders; this
+      // order's at_risk action must be among the results.
+      const action = actions.find(
+        (entry): entry is Extract<(typeof actions)[number], { kind: "at_risk" }> =>
+          entry.kind === "at_risk" && entry.orderId === orderId,
+      );
+      expect(action).toMatchObject({ kind: "at_risk", orderId, riderId: rider });
+      expect(action?.approvalId).toMatch(/^apr_/);
 
       const order = await stores.db.query<{ at_risk: boolean; status: string; rider_id: string }>(
         "SELECT at_risk, status, rider_id FROM orders WHERE id = $1",
@@ -188,7 +204,7 @@ describe("sweepZombieRiders", () => {
 
       const approval = await stores.db.query<{ status: string; action: string }>(
         "SELECT status, action FROM approvals WHERE id = $1",
-        [action.approvalId],
+        [action?.approvalId],
       );
       expect(approval.rows[0]).toEqual({ status: "pending", action: "force_cancel_order" });
 
@@ -196,8 +212,9 @@ describe("sweepZombieRiders", () => {
       const warning = messages.find((m) => m.type === "order_at_risk");
       expect(warning?.data).toMatchObject({ order_id: orderId, at_risk: true });
 
-      // A second sweep is a no-op: the incident is already open.
-      expect(await sweepZombieRiders(deps)).toEqual([]);
+      // A second sweep is a no-op for this order: the incident is already open.
+      const second = await sweepZombieRiders(deps);
+      expect(second.filter((entry) => entry.orderId === orderId)).toEqual([]);
     } finally {
       await subscriber.unsubscribe();
       await subscriber.quit();
