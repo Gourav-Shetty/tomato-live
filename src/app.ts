@@ -17,6 +17,8 @@ import { paymentRoutes } from "./modules/payments/routes.js";
 import { riderRoutes } from "./modules/riders/routes.js";
 import { supportRoutes } from "./modules/support/routes.js";
 import { osrmConfigFrom } from "./modules/tracking/osrm.js";
+import { registerOpsView } from "./modules/ops/opsView.js";
+import { simRoutes } from "./modules/sim/routes.js";
 import { AppError, errorHandler, notFoundHandler, registerOpenApi } from "./errors.js";
 
 /** External resources the app routes may need, supplied by the server or tests. */
@@ -37,6 +39,8 @@ declare module "fastify" {
     config: Config;
     /** Dispatch queue when the server supplied one (ops agent re-dispatch). */
     dispatchQueue?: Queue<DispatchJobData>;
+    /** Offer-timeout queue when the server supplied one (simulator accepts). */
+    offerTimeoutQueue?: Queue<OfferTimeoutJobData>;
   }
 }
 
@@ -53,6 +57,7 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
   app.decorate("db", db);
   app.decorate("config", config);
   if (deps.dispatchQueue !== undefined) app.decorate("dispatchQueue", deps.dispatchQueue);
+  if (deps.offerTimeoutQueue !== undefined) app.decorate("offerTimeoutQueue", deps.offerTimeoutQueue);
   // Connecting is not awaited: an unreachable Redis must not stop the app from
   // starting or answering health checks. Errors are logged, not thrown.
   const redis = createRedis(config.redisUrl, (error) => {
@@ -111,6 +116,10 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
   });
   await app.register(supportRoutes, { prefix: "/api/support" });
   await app.register(adminRoutes, { prefix: "/api/ops" });
+  // /ops God-View page + /api/ops/state + /api/ops/stream (admin).
+  await registerOpsView(app);
+  // /api/sim/* city simulator + chaos endpoints (admin; SIM_ENABLED).
+  await app.register(simRoutes, { prefix: "/api/sim" });
   // Eval routes are always registered: `/actors` only exists in EVAL_MODE,
   // and `/payments/simulate` refuses with 400 TEST_HOOK_DISABLED unless
   // TEST_HOOKS is on (so the hook is explicit and impossible to use by accident).

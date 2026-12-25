@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Tomato Live — Ops God-View</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<style>
+  :root { --bg:#0b0f14; --panel:#111827; --panel2:#0f172a; --line:#1f2937; --text:#e5e7eb; --muted:#94a3b8; --green:#22c55e; --amber:#f59e0b; --red:#ef4444; --blue:#38bdf8; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #app { display:flex; flex-direction:column; height:100%; }
+  header { display:flex; align-items:center; gap:10px; padding:8px 12px; background:var(--panel); border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  header h1 { font-size:15px; margin:0 8px 0 0; letter-spacing:.3px; white-space:nowrap; }
+  header h1 span { color:var(--green); }
+  .btn { background:#1f2937; color:var(--text); border:1px solid #334155; border-radius:6px; padding:5px 9px; cursor:pointer; font-size:12px; }
+  .btn:hover { background:#273449; }
+  .btn.primary { background:#166534; border-color:#15803d; }
+  .btn.danger { background:#7f1d1d; border-color:#991b1b; }
+  .btn.warn { background:#78350f; border-color:#92400e; }
+  .btn:disabled { opacity:.45; cursor:not-allowed; }
+  input, select { background:#0b1220; color:var(--text); border:1px solid #334155; border-radius:6px; padding:5px 8px; font-size:12px; }
+  .badge { padding:4px 9px; border-radius:999px; font-weight:600; font-size:12px; border:1px solid transparent; }
+  .badge.ok { background:#052e16; color:#86efac; border-color:#166534; }
+  .badge.bad { background:#450a0a; color:#fca5a5; border-color:#991b1b; }
+  .spacer { flex:1; }
+  main { flex:1; display:flex; min-height:0; }
+  #map { flex:1; min-width:0; background:#0b0f14; }
+  aside { width:390px; max-width:42vw; background:var(--panel2); border-left:1px solid var(--line); display:flex; flex-direction:column; min-height:0; }
+  .tabs { display:flex; border-bottom:1px solid var(--line); }
+  .tabs button { flex:1; background:transparent; color:var(--muted); border:0; padding:8px; cursor:pointer; font-size:12px; border-bottom:2px solid transparent; }
+  .tabs button.active { color:var(--text); border-bottom-color:var(--green); }
+  .tabpane { display:none; flex:1; overflow:auto; padding:10px; min-height:0; }
+  .tabpane.active { display:block; }
+  .card { background:#0b1220; border:1px solid var(--line); border-radius:8px; padding:8px 10px; margin-bottom:8px; }
+  .muted { color:var(--muted); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:11px; }
+  .row { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+  .pill { display:inline-block; padding:1px 7px; border-radius:999px; font-size:11px; background:#1e293b; border:1px solid #334155; }
+  .pill.PLACED { color:#93c5fd; } .pill.ACCEPTED { color:#fcd34d; } .pill.READY { color:#86efac; }
+  .pill.PICKED_UP { color:#67e8f9; } .pill.DELIVERED { color:#a7f3d0; } .pill.CANCELLED { color:#fca5a5; }
+  .pill.risk { color:#fca5a5; border-color:#991b1b; background:#450a0a; }
+  .eta-bar { display:flex; height:16px; border-radius:4px; overflow:hidden; border:1px solid #334155; margin:6px 0; }
+  .eta-bar div { height:100%; }
+  .eta-o2a { background:#64748b; } .eta-fm { background:#38bdf8; } .eta-wt { background:#f59e0b; } .eta-lm { background:#22c55e; }
+  .timeline-item { border-left:2px solid #334155; padding:3px 0 3px 8px; margin-left:4px; }
+  .timeline-item .k { font-weight:600; }
+  #toast { position:fixed; left:12px; bottom:12px; max-width:520px; max-height:40vh; overflow:auto; z-index:2000; display:flex; flex-direction:column; gap:6px; }
+  .toast { background:#0f172a; border:1px solid #334155; border-radius:8px; padding:8px 10px; font-size:12px; box-shadow:0 8px 24px rgba(0,0,0,.45); }
+  .toast.ok { border-color:#166534; } .toast.err { border-color:#991b1b; }
+  .chat-log { display:flex; flex-direction:column; gap:8px; margin-bottom:8px; }
+  .msg { padding:7px 9px; border-radius:8px; border:1px solid var(--line); background:#0b1220; white-space:pre-wrap; }
+  .msg.user { background:#0c1a2e; border-color:#1e3a5f; }
+  .msg .tools { margin-top:5px; color:var(--muted); font-size:11px; }
+  .legend { position:absolute; right:10px; bottom:10px; z-index:1000; background:rgba(15,23,42,.92); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:11px; }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:5px; }
+  #loginOverlay { position:fixed; inset:0; background:rgba(2,6,23,.88); z-index:3000; display:flex; align-items:center; justify-content:center; }
+  #loginOverlay .box { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:18px; width:340px; }
+  #loginOverlay h2 { margin:0 0 4px; font-size:16px; }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>🍅 Tomato Live <span>Ops God-View</span></h1>
+    <span class="row">
+      <input id="simRiders" type="number" min="1" max="150" value="20" style="width:62px" title="riders" />
+      <input id="simOrders" type="number" min="1" max="500" value="40" style="width:62px" title="orders" />
+      <button class="btn primary" id="btnSimStart">▶ Start City Sim</button>
+      <button class="btn" id="btnSimStop">■ Stop</button>
+    </span>
+    <span class="row">
+      <button class="btn warn" id="btnRace" title="50 riders race for one offer">⚡ 50-Rider Race</button>
+      <button class="btn warn" id="btnKill" title="Silence a rider's GPS mid-order">📵 Kill Rider GPS</button>
+      <button class="btn warn" id="btnRain" title="Flood one H3 cell with orders">🌧 Rain Surge</button>
+      <button class="btn warn" id="btnSpoof" title="Attempt a far DELIVERED">📍 Spoof Far Delivery</button>
+    </span>
+    <span class="spacer"></span>
+    <span id="simBadge" class="pill">sim: idle</span>
+    <span id="invBadge" class="badge ok">Invariants I1–I5: 0 violations</span>
+    <button class="btn" id="btnLogout" title="Clear token">logout</button>
+  </header>
+  <main>
+    <div id="map"></div>
+    <aside>
+      <div class="tabs">
+        <button data-tab="orders" class="active">Orders</button>
+        <button data-tab="order">Timeline &amp; ETA</button>
+        <button data-tab="copilot">AI Copilot</button>
+        <button data-tab="hitl">HITL</button>
+      </div>
+      <div class="tabpane active" id="tab-orders"><div id="ordersList" class="muted">Loading…</div></div>
+      <div class="tabpane" id="tab-order"><div id="orderDetail" class="muted">Select an order on the map or in the Orders tab.</div></div>
+      <div class="tabpane" id="tab-copilot">
+        <div class="chat-log" id="chatLog"></div>
+        <div class="row">
+          <input id="chatInput" placeholder="Ask the ops agent… e.g. why is this order late?" style="flex:1" />
+          <button class="btn primary" id="chatSend">Ask</button>
+        </div>
+        <div class="muted" style="margin-top:6px">Grounded tools: diagnose · timeline · rider telemetry · H3 surge · offer cascade · guardrailed actions.</div>
+      </div>
+      <div class="tabpane" id="tab-hitl"><div id="hitlList" class="muted">No pending approvals.</div></div>
+    </aside>
+  </main>
+</div>
+<div class="legend">
+  <div><i style="background:#22c55e"></i>surge 1.0x</div>
+  <div><i style="background:#f59e0b"></i>surge ~1.6x</div>
+  <div><i style="background:#ef4444"></i>surge 2.5x</div>
+  <div><i style="background:#38bdf8"></i>rider online</div>
+  <div><i style="background:#64748b"></i>rider offline</div>
+</div>
+<div id="toast"></div>
+
+<div id="loginOverlay">
+  <div class="box">
+    <h2>🍅 Ops God-View</h2>
+    <div class="muted" style="margin-bottom:10px">Sign in as an admin to watch the city live.</div>
+    <div class="row" style="margin-bottom:8px"><input id="loginEmail" value="admin@tomato.test" style="flex:1" /></div>
+    <div class="row" style="margin-bottom:10px"><input id="loginPassword" type="password" value="Admin123!" style="flex:1" /></div>
+    <button class="btn primary" id="loginBtn" style="width:100%">Sign in</button>
+    <div id="loginError" class="muted" style="margin-top:8px;color:#fca5a5"></div>
+  </div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="/ops/h3.js"></script>
+<script>
+(function () {
+  "use strict";
+  var TOKEN_KEY = "tomato_ops_token";
+  var token = localStorage.getItem(TOKEN_KEY) || "";
+  var state = null;
+  var selectedOrderId = null;
+  var hexLayers = {};
+  var riderLayers = {};
+  var orderLayers = {};
+  var routeLayers = [];
+  var orderTrackSource = null;
+  var opsStream = null;
+  var refreshTimer = null;
+
+  var map = L.map("map", { zoomControl: true, preferCanvas: true }).setView([12.9716, 77.5946], 13);
+  L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
+    maxZoom: 19, attribution: "&copy; OpenStreetMap &copy; CARTO"
+  }).addTo(map);
+
+  function $(id) { return document.getElementById(id); }
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]; }); }
+  function toast(text, kind) {
+    var el = document.createElement("div");
+    el.className = "toast " + (kind || "");
+    el.textContent = text;
+    $("toast").appendChild(el);
+    setTimeout(function () { el.remove(); }, 9000);
+  }
+  function api(path, opts) {
+    opts = opts || {};
+    opts.headers = Object.assign({ "content-type": "application/json" }, opts.headers || {});
+    if (token) opts.headers.authorization = "Bearer " + token;
+    return fetch(path, opts).then(function (res) {
+      return res.text().then(function (text) {
+        var json = {};
+        try { json = text ? JSON.parse(text) : {}; } catch (e) { json = { raw: text }; }
+        if (!res.ok) { var err = new Error((json.error && json.error.message) || ("HTTP " + res.status)); err.status = res.status; err.body = json; throw err; }
+        return json;
+      });
+    });
+  }
+
+  // ---------- Auth ----------
+  function showLogin() { $("loginOverlay").classList.remove("hidden"); }
+  function hideLogin() { $("loginOverlay").classList.add("hidden"); }
+  $("loginBtn").onclick = function () {
+    $("loginError").textContent = "";
+    api("/api/auth/login", { method: "POST", body: JSON.stringify({ email: $("loginEmail").value, password: $("loginPassword").value }) })
+      .then(function (res) {
+        if (!res.token) throw new Error("No token returned");
+        token = res.token; localStorage.setItem(TOKEN_KEY, token); hideLogin(); boot();
+      })
+      .catch(function (err) { $("loginError").textContent = err.message; });
+  };
+  $("btnLogout").onclick = function () {
+    token = ""; localStorage.removeItem(TOKEN_KEY);
+    if (opsStream) { opsStream.close(); opsStream = null; }
+    if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+    showLogin();
+  };
+
+  // ---------- Tabs ----------
+  Array.prototype.forEach.call(document.querySelectorAll(".tabs button"), function (btn) {
+    btn.onclick = function () {
+      Array.prototype.forEach.call(document.querySelectorAll(".tabs button"), function (b) { b.classList.remove("active"); });
+      Array.prototype.forEach.call(document.querySelectorAll(".tabpane"), function (p) { p.classList.remove("active"); });
+      btn.classList.add("active");
+      $("tab-" + btn.dataset.tab).classList.add("active");
+    };
+  });
+  function openTab(name) {
+    Array.prototype.forEach.call(document.querySelectorAll(".tabs button"), function (b) { b.classList.toggle("active", b.dataset.tab === name); });
+    Array.prototype.forEach.call(document.querySelectorAll(".tabpane"), function (p) { p.classList.toggle("active", p.id === "tab-" + name); });
+  }
+
+  // ---------- Rendering ----------
+  function surgeColor(surge) {
+    if (surge >= 2.2) return "#ef4444";
+    if (surge >= 1.6) return "#f97316";
+    if (surge >= 1.25) return "#f59e0b";
+    return "#22c55e";
+  }
+
+  function renderHexes(hexes) {
+    var seen = {};
+    hexes.forEach(function (hex) {
+      seen[hex.cell] = true;
+      var latlngs = hex.boundary.map(function (p) { return [p.lat, p.lng]; });
+      var color = surgeColor(hex.surge);
+      var layer = hexLayers[hex.cell];
+      if (!layer) {
+        layer = L.polygon(latlngs, { color: color, weight: 1, fillColor: color, fillOpacity: 0.22 }).addTo(map);
+        layer.bindTooltip("", { sticky: true });
+        hexLayers[hex.cell] = layer;
+      } else {
+        layer.setStyle({ color: color, fillColor: color });
+      }
+      layer.setTooltipContent(
+        "<b>" + esc(hex.cell) + "</b><br/>surge " + hex.surge + "x<br/>demand " + hex.demand + " · supply " + hex.supply
+      );
+    });
+    Object.keys(hexLayers).forEach(function (cell) { if (!seen[cell]) { map.removeLayer(hexLayers[cell]); delete hexLayers[cell]; } });
+  }
+
+  function renderRiders(riders) {
+    var seen = {};
+    riders.forEach(function (r) {
+      if (r.lat == null || r.lng == null) return;
+      seen[r.id] = true;
+      var color = r.online ? "#38bdf8" : "#64748b";
+      var layer = riderLayers[r.id];
+      if (!layer) {
+        layer = L.circleMarker([r.lat, r.lng], { radius: 5, color: color, fillColor: color, fillOpacity: 0.95, weight: 1 }).addTo(map);
+        riderLayers[r.id] = layer;
+      } else {
+        layer.setLatLng([r.lat, r.lng]);
+        layer.setStyle({ color: color, fillColor: color });
+      }
+      layer.bindTooltip(esc(r.name || r.id) + (r.online ? " · online" : " · offline") + " · load " + r.active);
+    });
+    Object.keys(riderLayers).forEach(function (id) { if (!seen[id]) { map.removeLayer(riderLayers[id]); delete riderLayers[id]; } });
+  }
+
+  function renderOrders(orders) {
+    routeLayers.forEach(function (l) { map.removeLayer(l); });
+    routeLayers = [];
+    var seen = {};
+    var ridersById = {};
+    (state && state.riders || []).forEach(function (r) { ridersById[r.id] = r; });
+    orders.forEach(function (o) {
+      if (o.status === "DELIVERED" || o.status === "CANCELLED") return;
+      seen[o.id] = true;
+      var color = o.at_risk ? "#ef4444" : (o.status === "READY" ? "#86efac" : o.status === "PICKED_UP" ? "#67e8f9" : "#fcd34d");
+      var layer = orderLayers[o.id];
+      if (!layer) {
+        layer = L.circleMarker([o.restaurant_lat, o.restaurant_lng], { radius: 7, color: color, fillColor: color, fillOpacity: 0.85, weight: 2 }).addTo(map);
+        layer.on("click", function () { selectOrder(o.id); });
+        orderLayers[o.id] = layer;
+      } else {
+        layer.setLatLng([o.restaurant_lat, o.restaurant_lng]);
+        layer.setStyle({ color: color, fillColor: color });
+      }
+      layer.bindTooltip("<b>" + esc(o.status) + "</b>" + (o.at_risk ? " · AT RISK" : "") + "<br/>" + esc(o.id.slice(0, 8)) + " · ₹" + (o.total_cents / 100));
+      if (o.rider_id && ridersById[o.rider_id] && ridersById[o.rider_id].lat != null && o.delivery_lat != null) {
+        var rp = ridersById[o.rider_id];
+        var line = L.polyline([[rp.lat, rp.lng], [o.delivery_lat, o.delivery_lng]], { color: "#38bdf8", weight: 1.5, opacity: 0.5, dashArray: "4 6" }).addTo(map);
+        routeLayers.push(line);
+      }
+    });
+    Object.keys(orderLayers).forEach(function (id) { if (!seen[id]) { map.removeLayer(orderLayers[id]); delete orderLayers[id]; } });
+  }
+
+  function renderOrdersList(orders) {
+    var html = "";
+    orders.forEach(function (o) {
+      html += '<div class="card" data-order="' + esc(o.id) + '" style="cursor:pointer">' +
+        '<div class="row"><span class="pill ' + esc(o.status) + '">' + esc(o.status) + "</span>" +
+        (o.at_risk ? '<span class="pill risk">AT RISK</span>' : "") +
+        '<span class="muted mono">' + esc(o.id.slice(0, 8)) + "</span><span class='spacer'></span><span>₹" + (o.total_cents / 100) + "</span></div>" +
+        '<div class="muted mono" style="margin-top:4px">' + esc(o.payment_status) + (o.rider_id ? " · rider " + esc(o.rider_id.slice(0, 8)) : " · no rider") + "</div></div>";
+    });
+    $("ordersList").innerHTML = html || '<div class="muted">No orders yet.</div>';
+    Array.prototype.forEach.call($("ordersList").querySelectorAll("[data-order]"), function (el) {
+      el.onclick = function () { selectOrder(el.dataset.order); };
+    });
+  }
+
+  function renderInvariants(inv) {
+    var badge = $("invBadge");
+    var violations = inv.double_assignments + inv.capacity_violations;
+    badge.textContent = "Invariants I1–I5: " + violations + " violations";
+    badge.className = "badge " + (violations === 0 ? "ok" : "bad");
+    badge.title = "double_assignments=" + inv.double_assignments + " capacity_violations=" + inv.capacity_violations +
+      " pending_offers=" + inv.pending_offers + " open_incidents=" + inv.open_incidents + " pending_approvals=" + inv.pending_approvals;
+  }
+
+  function renderSim(sim) {
+    $("simBadge").textContent = sim.running
+      ? "sim: running · riders " + sim.riders + " · orders " + sim.orders_created + "/" + sim.orders_target + " · delivered " + sim.orders_delivered
+      : "sim: idle";
+  }
+
+  function refreshState() {
+    return api("/api/ops/state").then(function (res) {
+      state = res;
+      renderHexes(res.hexes || []);
+      renderRiders(res.riders || []);
+      renderOrders(res.orders || []);
+      renderOrdersList(res.orders || []);
+      renderInvariants(res.invariants || {});
+      renderSim(res.sim || {});
+    }).catch(function (err) {
+      if (err.status === 401 || err.status === 403) { showLogin(); }
+    });
+  }
+
+  // ---------- Order detail: timeline + ETA breakdown ----------
+  function selectOrder(orderId) {
+    selectedOrderId = orderId;
+    openTab("order");
+    $("orderDetail").innerHTML = '<div class="muted">Loading order…</div>';
+    if (orderTrackSource) { orderTrackSource.close(); orderTrackSource = null; }
+    Promise.all([
+      api("/api/orders/" + orderId),
+      api("/api/orders/" + orderId + "/timeline?limit=25")
+    ]).then(function (results) {
+      var order = results[0], timeline = results[1];
+      var html = '<div class="card"><div class="row"><span class="pill ' + esc(order.status) + '">' + esc(order.status) + "</span>" +
+        '<span class="mono muted">' + esc(order.id) + "</span></div>" +
+        '<div class="muted" style="margin-top:4px">total ₹' + order.total + " · surge " + order.surge + "x" + (order.promised_at ? " · promised " + esc(order.promised_at) : "") + "</div></div>";
+      html += '<div class="card"><div class="row"><b>Decomposed ETA</b><span class="spacer"></span><span id="etaTotal" class="muted">…</span></div>' +
+        '<div class="eta-bar" id="etaBar"><div class="eta-o2a" style="width:0%"></div><div class="eta-fm" style="width:0%"></div><div class="eta-wt" style="width:0%"></div><div class="eta-lm" style="width:0%"></div></div>' +
+        '<div class="row muted mono" id="etaLegend"><span>O2A</span><span>FM</span><span>Wait</span><span>LM</span></div></div>';
+      html += '<div class="card"><b>Timeline</b><div style="margin-top:6px">';
+      (timeline.events || []).forEach(function (ev) {
+        html += '<div class="timeline-item"><div class="k">' + esc(ev.kind) + '</div><div class="muted mono">' + esc(ev.at) + "</div></div>";
+      });
+      html += "</div></div>";
+      $("orderDetail").innerHTML = html;
+      // Live ETA from the order's SSE snapshot.
+      orderTrackSource = new EventSource("/api/orders/" + orderId + "/track?token=" + encodeURIComponent(token));
+      orderTrackSource.addEventListener("snapshot", function (e) { applyEta(JSON.parse(e.data)); });
+      orderTrackSource.addEventListener("eta", function (e) { applyEta(JSON.parse(e.data)); });
+    }).catch(function (err) { $("orderDetail").innerHTML = '<div class="muted">' + esc(err.message) + "</div>"; });
+  }
+
+  function applyEta(payload) {
+    var b = payload.eta_breakdown;
+    if (!b) return;
+    var total = Math.max(1, (b.o2a_seconds || 0) + (b.fm_seconds || 0) + (b.wt_seconds || 0) + (b.lm_seconds || 0));
+    var bar = $("etaBar");
+    if (!bar) return;
+    var parts = bar.children;
+    parts[0].style.width = ((b.o2a_seconds || 0) / total * 100) + "%";
+    parts[1].style.width = ((b.fm_seconds || 0) / total * 100) + "%";
+    parts[2].style.width = ((b.wt_seconds || 0) / total * 100) + "%";
+    parts[3].style.width = ((b.lm_seconds || 0) / total * 100) + "%";
+    $("etaTotal").textContent = (payload.eta_seconds != null ? payload.eta_seconds + "s" : "n/a") + " · " + (b.source || "haversine");
+    $("etaLegend").innerHTML = "<span>O2A " + b.o2a_seconds + "s</span><span>FM " + b.fm_seconds + "s</span><span>Wait " + b.wt_seconds + "s</span><span>LM " + b.lm_seconds + "s</span>";
+  }
+
+  // ---------- AI Copilot ----------
+  function addChat(role, text, extraHtml) {
+    var el = document.createElement("div");
+    el.className = "msg " + role;
+    el.innerHTML = esc(text) + (extraHtml || "");
+    $("chatLog").appendChild(el);
+    $("chatLog").scrollTop = $("chatLog").scrollHeight;
+  }
+  function askAgent() {
+    var q = $("chatInput").value.trim();
+    if (!q) return;
+    $("chatInput").value = "";
+    addChat("user", q);
+    var body = { question: q };
+    if (selectedOrderId) body.order_id = selectedOrderId;
+    api("/api/ops/agent", { method: "POST", body: JSON.stringify(body) }).then(function (res) {
+      var extra = '<div class="tools">tools: ' + esc((res.tool_calls || []).map(function (t) { return t.tool + (t.ok ? "" : " (failed)"); }).join(", ") || "none");
+      if ((res.policy_actions || []).length) extra += "<br/>actions: " + esc(res.policy_actions.map(function (a) { return a.action + (a.executed ? " ✓" : " ✗"); }).join(", "));
+      if ((res.hitl_tickets || []).length) extra += "<br/>HITL tickets: " + esc(res.hitl_tickets.map(function (t) { return t.approval_id; }).join(", "));
+      extra += "</div>";
+      addChat("assistant", res.answer, extra);
+      if ((res.hitl_tickets || []).length) loadHitl();
+    }).catch(function (err) { addChat("assistant", "Error: " + err.message); });
+  }
+  $("chatSend").onclick = askAgent;
+  $("chatInput").addEventListener("keydown", function (e) { if (e.key === "Enter") askAgent(); });
+
+  // ---------- HITL approvals ----------
+  function loadHitl() {
+    api("/api/ops/approvals?status=pending").then(function (res) {
+      var list = res.approvals || [];
+      if (!list.length) { $("hitlList").innerHTML = '<div class="muted">No pending approvals.</div>'; return; }
+      var html = "";
+      list.forEach(function (a) {
+        html += '<div class="card"><div class="row"><b>' + esc(a.action) + '</b><span class="spacer"></span><span class="pill">' + esc(a.status) + "</span></div>" +
+          '<div class="muted mono" style="margin:4px 0">' + esc(a.approval_id) + "<br/>order " + esc(a.order_id) + "<br/>" + esc(a.before_state && a.before_state.status) + " → " + esc(a.after_state && a.after_state.status) + "</div>" +
+          '<div class="muted">' + esc(a.reason || "") + "</div>" +
+          '<div class="row" style="margin-top:6px"><button class="btn primary" data-confirm="' + esc(a.approval_id) + '">Confirm cancel</button>' +
+          '<button class="btn" data-reject="' + esc(a.approval_id) + '">Reject</button></div></div>';
+      });
+      $("hitlList").innerHTML = html;
+      Array.prototype.forEach.call($("hitlList").querySelectorAll("[data-confirm]"), function (b) {
+        b.onclick = function () { api("/api/ops/approvals/" + b.dataset.confirm + "/confirm", { method: "POST", body: JSON.stringify({ reason: "confirmed in /ops" }) }).then(function () { toast("Approval executed", "ok"); loadHitl(); refreshState(); }).catch(function (e) { toast("Confirm failed: " + e.message, "err"); }); };
+      });
+      Array.prototype.forEach.call($("hitlList").querySelectorAll("[data-reject]"), function (b) {
+        b.onclick = function () { api("/api/ops/approvals/" + b.dataset.reject + "/reject", { method: "POST", body: JSON.stringify({ reason: "rejected in /ops" }) }).then(function () { toast("Approval rejected", "ok"); loadHitl(); }).catch(function (e) { toast("Reject failed: " + e.message, "err"); }); };
+      });
+    }).catch(function () {});
+  }
+
+  // ---------- Simulator + chaos ----------
+  function post(path, body) {
+    return api(path, { method: "POST", body: JSON.stringify(body || {}) });
+  }
+  $("btnSimStart").onclick = function () {
+    post("/api/sim/start", { riders: Number($("simRiders").value) || 20, orders: Number($("simOrders").value) || 40, duration_sec: 180 })
+      .then(function (res) { toast("City sim started: " + res.riders + " riders, target " + res.orders_target + " orders", "ok"); refreshState(); })
+      .catch(function (e) { toast("Sim start failed: " + e.message, "err"); });
+  };
+  $("btnSimStop").onclick = function () { post("/api/sim/stop").then(function () { toast("City sim stopped", "ok"); refreshState(); }).catch(function (e) { toast(e.message, "err"); }); };
+  $("btnRace").onclick = function () {
+    post("/api/sim/chaos/race-accept").then(function (r) { toast("50-Rider Race → 200 OK: " + r.ok_200 + " · 409: " + r.conflict_409 + " · DB invariant: " + r.db_invariant_check, r.db_invariant_check === "PASS" ? "ok" : "err"); refreshState(); }).catch(function (e) { toast("Race failed: " + e.message, "err"); });
+  };
+  $("btnKill").onclick = function () {
+    post("/api/sim/chaos/kill-rider-gps").then(function (r) { toast("Killed GPS for rider " + String(r.rider_id).slice(0, 8) + " → actions: " + JSON.stringify(r.actions), "ok"); refreshState(); }).catch(function (e) { toast("Kill failed: " + e.message, "err"); });
+  };
+  $("btnRain").onclick = function () {
+    post("/api/sim/chaos/rain-surge", { orders: 35 }).then(function (r) { toast("Rain Surge in " + r.cell + " → " + r.orders_created + " orders · surge " + r.surge_before + "x → " + r.surge_after + "x", "ok"); refreshState(); }).catch(function (e) { toast("Rain failed: " + e.message, "err"); });
+  };
+  $("btnSpoof").onclick = function () {
+    post("/api/sim/chaos/spoof-far-delivery").then(function (r) { toast("Spoof far delivery → HTTP " + r.status_code + " " + (r.error_code || "accepted") + (r.distance_m != null ? " (" + Math.round(r.distance_m) + "m > " + r.radius_m + "m)" : ""), r.blocked ? "ok" : "err"); refreshState(); }).catch(function (e) { toast("Spoof failed: " + e.message, "err"); });
+  };
+
+  // ---------- Live stream ----------
+  function connectStream() {
+    if (opsStream) opsStream.close();
+    opsStream = new EventSource("/api/ops/stream?token=" + encodeURIComponent(token));
+    var pending = null;
+    opsStream.onmessage = function () {
+      if (pending) return;
+      pending = setTimeout(function () { pending = null; refreshState(); }, 800);
+    };
+    opsStream.onerror = function () { /* EventSource reconnects on its own. */ };
+  }
+
+  function boot() {
+    refreshState();
+    loadHitl();
+    connectStream();
+    if (refreshTimer) clearInterval(refreshTimer);
+    refreshTimer = setInterval(function () { refreshState(); loadHitl(); }, 3000);
+  }
+
+  if (token) { hideLogin(); boot(); } else { showLogin(); }
+})();
+</script>
+</body>
+</html>

@@ -192,6 +192,43 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
     },
   );
 
+  app.get<{ Querystring: { status?: string } }>(
+    "/approvals",
+    {
+      preHandler: [app.authenticate, requireRole("admin")],
+      schema: {
+        tags: ["ops"],
+        summary: "List approval tickets (newest first; optional ?status=pending)",
+        querystring: {
+          type: "object",
+          properties: { status: { type: "string", maxLength: 20 } },
+        },
+      },
+    },
+    async (request) => {
+      const status = request.query.status;
+      const res = await app.db.query<Record<string, unknown>>(
+        status === undefined
+          ? "SELECT * FROM approvals ORDER BY created_at DESC LIMIT 30"
+          : "SELECT * FROM approvals WHERE status = $1 ORDER BY created_at DESC LIMIT 30",
+        status === undefined ? [] : [status],
+      );
+      return {
+        approvals: res.rows.map((row) => ({
+          approval_id: row.id,
+          action: row.action,
+          order_id: row.order_id,
+          status: row.status,
+          before_state: row.before_state,
+          after_state: row.after_state,
+          reason: row.reason,
+          created_at: new Date(row.created_at as string).toISOString(),
+          expires_at: new Date(row.expires_at as string).toISOString(),
+        })),
+      };
+    },
+  );
+
   app.get<{ Params: { id: string } }>(
     "/approvals/:id",
     {
