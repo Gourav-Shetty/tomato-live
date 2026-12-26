@@ -131,3 +131,10 @@ the accept, the SSE snapshot and the support question.
 The Free plan sleeps services without traffic; the running BullMQ worker is
 outbound traffic, and an external uptime ping on `/healthz` is the fallback.
 The live link must stay up until 31 Jan.
+
+Live since 26 Dec 2026: https://app-production-0d24c6a1.up.railway.app/app/
+(Railway project `tomato-live`, services `app`, `Postgres`, `Redis`; the app
+listens on Railway's injected `PORT` — 8080 — and the public domain targets
+that port). If the Railway trial credit runs low before 31 Jan, add credit or
+move the same repo + Dockerfile to another container host; nothing is
+Railway-specific.

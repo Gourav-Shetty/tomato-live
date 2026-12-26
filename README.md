@@ -12,6 +12,11 @@ Postgres and Redis. The original single-page `/ops` dashboard is still served
 for the classic view.
 
 This is the India AI Open - Round 2 - Software Engineer (Backend) submission.
+
+- **Live app:** https://app-production-0d24c6a1.up.railway.app/app/ (root redirects there; `/app/login` has one-click demo seats)
+- **API docs:** https://app-production-0d24c6a1.up.railway.app/docs
+- **Repo:** https://github.com/Gourav-Shetty/tomato-live
+
 The design document is [`docs/superpowers/specs/2026-12-21-tomato-live-design.md`](docs/superpowers/specs/2026-12-21-tomato-live-design.md),
 the Autonomous Ops Edition plan is [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md),
 and the reasoning behind the big choices is in [`ARCHITECTURE.md`](ARCHITECTURE.md).
