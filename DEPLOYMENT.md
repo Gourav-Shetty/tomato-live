@@ -1,8 +1,10 @@
 # Deployment (Railway)
 
 The code is deployable as-is: the [`Dockerfile`](Dockerfile) builds a
-`node:24-alpine` image that runs `node dist/server.js`, and the server listens on
-`0.0.0.0:$PORT` (default 3000) with `/healthz` for the platform healthcheck.
+`node:24-alpine` image that compiles the API, builds the React app into
+`web/dist/`, and runs `node dist/server.js`. The server listens on
+`0.0.0.0:$PORT` (default 3000) with `/healthz` for the platform healthcheck,
+and serves the web app at `/app/` (`/` redirects there).
 
 **Status:** everything that can be done locally is done and verified
 (`docker build`, the full stack, migrations, seed, the smoke script and the test
@@ -61,8 +63,8 @@ the other services, which are easiest to type in the dashboard:
 | `PUBLIC_BASE_URL` | `https://<app>.up.railway.app` once the domain exists (reserved for clients; the server does not read it today) |
 | `OFFER_TIMEOUT_MS` | optional, default `30000` |
 | `RATE_LIMIT_GLOBAL_MAX` / `RATE_LIMIT_WINDOW_MS` | optional, defaults `1000` / `60000`; the limiter is keyed per authenticated user, so the simulator and the grader fit |
-| `SIM_ENABLED` | optional, default `true` (city simulator + chaos endpoints + `/ops` God-View) |
-| `OPS_UI_ENABLED` | optional, default `true` (serves `/ops`) |
+| `SIM_ENABLED` | optional, default `true` (city simulator + chaos endpoints + the web app's demo checkout `POST /api/orders/:id/pay`) |
+| `OPS_UI_ENABLED` | optional, default `true` (serves the classic `/ops` page; the React app at `/app/` is always served when `web/dist` is in the image) |
 | `TEST_HOOKS` | optional, default `false`; set `true` only if you want `POST /api/eval/payments/simulate` (refused when `NODE_ENV=production`, so leave it off on Railway) |
 | `H3_RESOLUTION` / `H3_SURGE_ALPHA` | optional, defaults `8` / `0.5` |
 | `JIT_ENABLED` | optional, default `true` |
@@ -73,8 +75,11 @@ Eval riders returned by `POST /api/eval/actors` have a profile but no position
 or presence yet: `POST /api/riders/:id/location` for each rider (the simulator
 and smoke script do this) before dispatch can offer them an order.
 
-The `/ops` God-View is served at `https://<app>.up.railway.app/ops` (sign in
-with `admin@tomato.test` / `Admin123!` after `npm run seed`). The simulator and
+The web app is served at `https://<app>.up.railway.app/app/` (the root `/`
+redirects there). `/app/login` has one-click demo seats for customer,
+restaurant, rider and ops; the landing page also enters those seats directly.
+The classic God-View is at `https://<app>.up.railway.app/ops` (sign in with
+`admin@tomato.test` / `Admin123!` after `npm run seed`). The simulator and
 chaos endpoints live under `/api/sim/*` (admin token required).
 
 ### 5. Deploy
@@ -102,7 +107,13 @@ Postgres → Connect → `DATABASE_PUBLIC_URL`):
 $env:DATABASE_URL = "postgres://postgres:<password>@<host>:<port>/railway"
 npm run migrate
 npm run seed
+npm run seed:demo     # optional: three more kitchens + menus for the web app
 ```
+
+`npm run seed` creates the four demo logins, the Tomato Demo Kitchen and its
+menu. `npm run seed:demo` adds Dosa District, Biryani Bureau and Filter & Fork
+(owned by the same demo restaurant account) so the customer screen has a real
+choice. Both are idempotent.
 
 ### 8. Smoke test the live URL
 

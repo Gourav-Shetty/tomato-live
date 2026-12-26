@@ -1,6 +1,9 @@
 # Keep the build context to what the image needs.
 node_modules
 dist
+web/node_modules
+web/dist
+*.tsbuildinfo
 coverage
 .git
 .gitignore

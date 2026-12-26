@@ -5,6 +5,7 @@ import { hashPassword } from "../src/auth/password.js";
 import type { Role } from "../src/auth/guards.js";
 import { loadConfig } from "../src/config.js";
 import { createPool } from "../src/db/pool.js";
+import { DEMO_KITCHEN, seedMenu } from "./demoMenu.js";
 
 export type DemoAccount = { email: string; password: string; role: Role; name: string };
 
@@ -46,8 +47,15 @@ export async function seedDemoLogins(pool: Pool): Promise<void> {
         if (existing.rowCount === 0) {
           await client.query(
             "INSERT INTO restaurants (user_id, name, lat, lng) VALUES ($1, $2, $3, $4)",
-            [userId, "Tomato Demo Kitchen", 12.9716, 77.5946],
+            [userId, DEMO_KITCHEN.name, DEMO_KITCHEN.lat, DEMO_KITCHEN.lng],
           );
+        }
+        const kitchen = await client.query<{ id: string }>(
+          "SELECT id FROM restaurants WHERE user_id = $1 ORDER BY name LIMIT 1",
+          [userId],
+        );
+        if (kitchen.rows[0] !== undefined) {
+          await seedMenu(client, kitchen.rows[0].id, DEMO_KITCHEN.menu);
         }
       }
 

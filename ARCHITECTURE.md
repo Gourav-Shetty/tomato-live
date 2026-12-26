@@ -315,3 +315,86 @@ SSE gateway opens one subscriber connection per stream; at scale you would
 share one subscriber per instance instead. The offline sweeper and the
 reconciler already run in bounded batches and are safe to run on more than
 one instance (their updates are guarded).
+
+## Frontend architecture (the React app at `/app/`)
+
+The brief grades the API, but the product needed a face. The web app is a
+React 19 + Vite + TypeScript single-page app in `web/`, built to `web/dist/`
+and served by Fastify under `/app/`. The API-only test suite never builds it:
+`registerWebApp` is a no-op when `web/dist` is absent, and the single
+not-found handler in `app.ts` falls back to `index.html` only for GETs under
+`/app/` without a file extension. `/` redirects to `/app/`; `/ops` and `/docs`
+are untouched.
+
+**Read models, not contract changes.** The screens need joined data (kitchen
+name and coordinates, items, customer name, rider name, payment status,
+`at_risk`) that the contract order JSON deliberately does not carry. Instead
+of widening `GET /api/orders/:id`, a small additive module
+(`src/modules/app/routes.ts`) adds `GET /api/restaurants`, `GET /api/me/context`,
+`GET /api/orders` (role-scoped), `GET /api/orders/:id/detail`,
+`GET /api/riders/:id/offer-board` and `POST /api/orders/:id/pay`. The detail
+route calls the same `getOrder` authorization before reading; the offer board
+returns the same pending offers as the contract route plus the order details a
+rider needs to decide. Every graded endpoint keeps its exact shape.
+
+**Demo checkout is the real ledger.** `POST /api/orders/:id/pay` is gated by
+`SIM_ENABLED` (default true) and only the owning customer or an admin may call
+it. It runs `simulatePaymentOutcome`, which reuses the same
+`applyPaymentSucceeded` transaction as the signed webhook (payments row,
+guarded order update, timeline event, outbox event). It is the demo payment
+rail, not a PSP integration; with `SIM_ENABLED=false` the button is refused.
+
+**State and live data.** Auth is a small context (`token` + `/api/me/context`)
+persisted in `localStorage`; the login response only carries id/role/email, so
+the provider returns the richer context user before navigating. The tracking
+screen opens one `EventSource` on `/api/orders/:id/track?token=...` and handles
+`snapshot`, `status`, `rider_location`, `eta` and `order_paid`, with a 5 s
+detail poll as a fallback. The kitchen board, rider console and Ops snapshot
+poll their read models (3 s / 2–3 s / 3 s); the Ops page also listens to
+`/api/ops/stream` for the live wire and refreshes on events. Polling was chosen
+over adding more SSE channels because those screens are low-cardinality and
+the contract stream already exists.
+
+**The 3D rider is procedural.** `web/src/components/RiderScene.tsx` builds the
+scooter, rider, delivery box, road, H3 tiles and floating order chips from
+Three.js primitives and a canvas texture — no downloaded model, no external
+asset, no network fetch. The road dashes scroll, the wheels spin, the rider
+bobs and the camera leans with the pointer. Under `prefers-reduced-motion`
+everything holds still; without WebGL an SVG fallback renders. The scene is a
+lazy chunk (Three.js + drei) so the landing shell paints first, and the rider
+console reuses a compact variant.
+
+**Maps.** The customer and rider screens use a custom SVG map (`RouteMap.tsx`)
+projected from real lat/lng: stylised Bengaluru roads, lakes and parks,
+neighbourhood labels, restaurant/drop markers, a drawn route and a spring-
+animated rider marker. It needs no tile network and keeps the brand palette.
+The Ops God-View uses Leaflet with Esri's keyless Dark Gray Canvas tiles (CARTO's
+dark tiles now answer with an API-key watermark), H3 hex polygons from
+`/api/ops/state`, rider and order markers, and a selected-order route.
+
+**The demo conductor.** `web/src/lib/conductor.ts` lets a reviewer watch a
+whole order from the customer screen without a second tab. It logs in as the
+seeded demo kitchen and demo rider, then drives the real API: pay, accept,
+ready, ping the rider online at the kitchen, poll the offer board, accept,
+pick up, interpolate GPS pings to the door, deliver. Nothing is written
+directly to the database and no endpoint is bypassed. It is a demo aid, so it
+is labelled "Demo mode" and works best with the simulator idle (a busy demo
+rider may hold another offer or be at capacity).
+
+**Design system.** Tailwind CSS v4 tokens (`@theme`) define paper, ink,
+tomato, basil, saffron and night scales; Fraunces (display), Manrope (UI) and
+JetBrains Mono (labels/data) are bundled via `@fontsource-variable`, so there
+are no runtime font requests. Motion drives page transitions, the cart,
+drawers, the stepper and the Ops tabs; CSS handles hover/press states. The
+icon set is hand-drawn SVG (no emoji). Route-level `React.lazy` splits the
+dashboard, tracking, Ops (Leaflet) and 3D chunks; the entry chunk is ~132 KB
+gzipped.
+
+**Trade-offs.** A token in `localStorage` is acceptable for a demo SPA but is
+not the hardening a production auth flow would use (httpOnly cookie or
+short-lived in-memory token). The rider navigation is a simulation (straight-
+line interpolation with real pings) rather than a turn-by-turn map SDK; the
+backend's OSRM hook is the production path for road ETA. The kitchen and rider
+screens poll rather than stream; at higher scale those would move to SSE or
+WebSocket channels. The demo conductor is intentionally visible and labelled;
+it is not part of the graded contract.

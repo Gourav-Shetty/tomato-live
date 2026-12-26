@@ -19,6 +19,8 @@ import { supportRoutes } from "./modules/support/routes.js";
 import { osrmConfigFrom } from "./modules/tracking/osrm.js";
 import { registerOpsView } from "./modules/ops/opsView.js";
 import { simRoutes } from "./modules/sim/routes.js";
+import { appRoutes } from "./modules/app/routes.js";
+import { handleWebFallback, registerWebApp } from "./modules/web/routes.js";
 import { AppError, errorHandler, notFoundHandler, registerOpenApi } from "./errors.js";
 
 /** External resources the app routes may need, supplied by the server or tests. */
@@ -96,7 +98,6 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
 
   await registerOpenApi(app);
   app.setErrorHandler(errorHandler);
-  app.setNotFoundHandler(notFoundHandler);
 
   app.decorate("authenticate", authenticate);
 
@@ -124,6 +125,17 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
   // and `/payments/simulate` refuses with 400 TEST_HOOK_DISABLED unless
   // TEST_HOOKS is on (so the hook is explicit and impossible to use by accident).
   await app.register(evalRoutes, { prefix: "/api/eval" });
+  // Additive app read models for the React UI (kitchens, role-scoped orders,
+  // offer board, demo checkout). None of the graded contract routes change.
+  await app.register(appRoutes, { prefix: "/api" });
+  // Built React app under /app/ (no-op when web/dist is absent).
+  await registerWebApp(app);
+  // One not-found handler for the whole app: SPA routes under /app/ get
+  // index.html, everything else keeps the contract JSON 404 envelope.
+  app.setNotFoundHandler((request, reply) => {
+    if (handleWebFallback(request, reply)) return;
+    notFoundHandler(request, reply);
+  });
 
   return app;
 }

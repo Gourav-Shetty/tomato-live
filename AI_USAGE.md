@@ -75,3 +75,35 @@ for that pass is [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md).
 Secrets, the Railway project, the public GitHub repository, and the final
 submission are the owner's. Nothing in this repository contains a credential;
 only `.env.example` lists variable names.
+
+## Web app (third build pass)
+
+The owner asked for a full, working, modern frontend for the app with React,
+Framer Motion (Motion), Three.js and a clean, anti-"AI slop" visual direction,
+using the design-taste-frontend, frontend-ui-engineering, ui-ux-pro-max and
+ui-styling skills.
+
+- The coding agent read the existing API surface first and added only additive
+  read models (`src/modules/app/routes.ts`) plus static serving
+  (`src/modules/web/routes.ts`); no graded endpoint changed shape.
+- The visual direction was chosen from the product, not a template: warm paper,
+  ink, tomato red and basil green; Fraunces + Manrope + JetBrains Mono bundled
+  locally; a hand-drawn SVG icon set; editorial typography and asymmetric
+  layouts instead of generic dashboard cards. No purple gradients, no stock
+  illustrations, no emoji icons.
+- The 3D delivery rider is a procedural Three.js model built from primitives
+  (no downloaded model or texture), with reduced-motion and no-WebGL fallbacks.
+  The customer/rider map is a custom SVG projection of real coordinates; the
+  Ops map uses Leaflet with a keyless dark basemap.
+- The demo conductor (`web/src/lib/conductor.ts`) was written to drive the real
+  API as the demo kitchen and rider so the customer flow can be demonstrated in
+  one tab. It is labelled "Demo mode" and does not bypass any endpoint.
+- Verification was done in a real browser (Playwright) at 1440x900 and
+  390x844: landing, login, customer menu/cart, order placement, live tracking,
+  demo conductor end-to-end, kitchen accept/ready, rider shift/offer/accept/
+  navigate/pickup/deliver, Ops map/simulator/Copilot/approvals, mobile drawer
+  and mobile Ops. Console errors were checked on each pass; the one real bug
+  found (the login response has no display name, so the shell crashed before
+  context loaded) was fixed by returning the context user from `adopt`.
+- The backend test suite was re-run after the additive routes and static
+  serving were added; the API contract tests remain the source of truth.

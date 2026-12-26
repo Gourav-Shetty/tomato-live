@@ -1,12 +1,15 @@
 # Tomato Live — Autonomous Ops Edition
 
-Order-dispatch and live-tracking backend for a food-delivery marketplace: a
+Order-dispatch and live-tracking platform for a food-delivery marketplace: a
 Fastify API plus an async dispatch worker, an H3 hexagonal spatial brain,
 Redis GEO rider tracking, SSE live tracking with a decomposed ETA, signed
 payment webhooks, grounded AI support, a grounded Ops & Triage agent, a
 self-healing state machine (zombie-rider dead-man switch, geo-fenced proof of
 delivery, HITL approvals), a Bengaluru city simulator with chaos endpoints,
-and a single-page `/ops` God-View dashboard — backed by Postgres and Redis.
+and a full React web app at `/app/` (landing, customer ordering + live
+tracking, kitchen board, rider console, and the Ops God-View) — backed by
+Postgres and Redis. The original single-page `/ops` dashboard is still served
+for the classic view.
 
 This is the India AI Open - Round 2 - Software Engineer (Backend) submission.
 The design document is [`docs/superpowers/specs/2026-12-21-tomato-live-design.md`](docs/superpowers/specs/2026-12-21-tomato-live-design.md),
@@ -19,12 +22,19 @@ log the brief asks for is in [`AI_USAGE.md`](AI_USAGE.md).
 
 Node 24, TypeScript (strict), Fastify 5, Postgres 16, Redis 7, BullMQ,
 `h3-js` (H3 hexagonal grid), `@fastify/jwt`, `@fastify/swagger` (OpenAPI at
-`/docs`), `@fastify/rate-limit`, `pg`, `ioredis`, `zod`, `vitest`.
+`/docs`), `@fastify/static`, `@fastify/rate-limit`, `pg`, `ioredis`, `zod`,
+`vitest`.
+
+Frontend (`web/`): React 19, Vite 8, TypeScript, Tailwind CSS v4, Motion
+(Framer Motion), Three.js with `@react-three/fiber` + `@react-three/drei` (the
+hand-built low-poly delivery rider), Leaflet (Ops map), bundled Fraunces /
+Manrope / JetBrains Mono variable fonts. The built app is served by Fastify
+under `/app/`; `/` redirects there.
 
 One deployable: `src/server.ts` starts the API, the dispatch/timeout workers,
 the offline sweeper, the zombie-rider dead-man switch, the outbox relay and
 the dispatch reconciler in the same process, so a single container is the
-whole application.
+whole application (API + workers + built web app).
 
 ## Quick start (local)
 
@@ -41,12 +51,22 @@ Copy-Item .env.example .env      # bash: cp .env.example .env
 # 3. Schema and demo data
 npm run migrate
 npm run seed
+npm run seed:demo                # optional: 3 more kitchens + menus
 
-# 4. Run it
-npm run dev                      # tsx watch, http://localhost:3000
-# or a production build:
-npm run build; npm start
+# 4. Build the web app and run it
+npm --prefix web install
+npm run build:web                # emits web/dist, served by Fastify at /app/
+npm run build; npm start         # or: npm run dev (API only, use dev:web for HMR)
+
+# 5. Open the app
+#    http://localhost:3000/app/   (landing + demo seats)
+#    http://localhost:3000/docs   (Swagger UI)
+#    http://localhost:3000/ops    (classic God-View)
 ```
+
+For frontend hot reload, run the API (`npm run dev`) and `npm run dev:web` in
+two terminals; Vite serves <http://localhost:5173/app/> and proxies `/api` to
+port 3000.
 
 Check it is up:
 
@@ -55,8 +75,8 @@ curl.exe http://localhost:3000/healthz     # {"status":"ok"}
 ```
 
 Interactive API docs: <http://localhost:3000/docs> (OpenAPI JSON at
-`/docs/json`). Ops God-View: <http://localhost:3000/ops> (sign in with the
-admin demo login).
+`/docs/json`). Web app: <http://localhost:3000/app/> (one-click demo seats on
+`/app/login`). Classic Ops God-View: <http://localhost:3000/ops>.
 
 ## Configuration
 
@@ -89,7 +109,7 @@ startup.
 | `APPROVAL_TTL_SEC` | `300` | HITL approval ticket TTL. |
 | `OUTBOX_POLL_MS` | `500` | Transactional outbox relay poll interval. |
 | `TEST_HOOKS` | `false` | Enables `POST /api/eval/payments/simulate`. **Refused when `NODE_ENV=production`.** |
-| `SIM_ENABLED` | `true` | Enables `/api/sim/*` city simulator + chaos endpoints. |
+| `SIM_ENABLED` | `true` | Enables `/api/sim/*` city simulator + chaos endpoints, and the demo checkout `POST /api/orders/:id/pay` used by the web app. |
 | `OPS_UI_ENABLED` | `true` | Serves the `/ops` God-View page and its h3 bundle. |
 | `LLM_API_KEY` / `LLM_PROVIDER` / `LLM_BASE_URL` / `LLM_MODEL` | `""` | Optional LLM rephrase for support answers (deterministic templates are the default). |
 
@@ -124,6 +144,13 @@ and idempotent, and dropping one is worse than any abuse it could carry.
 | customer | `customer@tomato.test` | `Customer123!` |
 | restaurant | `restaurant@tomato.test` | `Restaurant123!` |
 | rider | `rider@tomato.test` | `Rider123!` |
+
+`npm run seed` also gives the demo restaurant its menu (Tomato Demo Kitchen).
+`npm run seed:demo` (optional, idempotent) adds three more kitchens owned by
+the same demo restaurant account — Dosa District, Biryani Bureau and Filter &
+Fork — each with a menu, so the customer has a real choice and the kitchen
+board has a location switcher. The web app's `/app/login` page has one-click
+demo seats for all four accounts.
 
 For scripted grading there is also `POST /api/eval/actors` (only with
 `EVAL_MODE=true`), which returns ready-made riders, restaurants and customers
@@ -179,7 +206,21 @@ paise in the database and exposed as `total` (rupees, 2 dp), `total_cents` and
 | `POST` | `/api/sim/chaos/kill-rider-gps` | admin | Silence a rider mid-order → dead-man switch heals it. |
 | `POST` | `/api/sim/chaos/rain-surge` | admin | Flood one H3 cell with orders → surge rises. |
 | `POST` | `/api/sim/chaos/spoof-far-delivery` | admin | Attempt a far DELIVERED → 409 GEO_MISMATCH. |
-| `GET` | `/ops` | anyone (page) | Single-page God-View dashboard (Leaflet + H3 + SSE + chaos buttons). |
+| `GET` | `/ops` | anyone (page) | Classic single-page God-View dashboard (Leaflet + H3 + SSE + chaos buttons). |
+
+### App read models (additive, for the web app)
+
+These routes exist so the React screens load in one round trip. None of the
+graded contract endpoints changed shape.
+
+| Method | Path | Who | Purpose |
+|---|---|---|---|
+| `GET` | `/api/restaurants` | any role | Kitchens with menus (kitchens without a menu are hidden unless they are yours). |
+| `GET` | `/api/me/context` | any role | `{user, rider, restaurants}` — display name plus the rider profile (with live presence) or owned kitchens. |
+| `GET` | `/api/orders` | any role | Role-scoped order list with items, kitchen, customer, rider, delivery point, payment status and `at_risk` (`?limit=`, `?active=true`). |
+| `GET` | `/api/orders/:id/detail` | order participants, admin | The same enriched order for one id; access rules identical to `GET /api/orders/:id`. |
+| `POST` | `/api/orders/:id/pay` | owning customer, admin | Demo checkout: settles the order through the real payment transaction (`SIM_ENABLED=true` only). |
+| `GET` | `/api/riders/:id/offer-board` | that rider, admin | Pending offers with kitchen, items, drop-off, expiry and pickup/drop distances. The contract `GET /api/riders/:id/offers` still returns exactly `{"offers":[{"offer_id","order_id"}]}`. |
 
 ### Order lifecycle
 
@@ -277,15 +318,23 @@ in-transaction `expires_at` check and the re-check of `orders.rider_id`.
 | Ops: self-healing | ✅ zombie-rider dead-man switch, geo-fenced proof, HITL approvals | `src/modules/riders/zombieSweeper.ts`, `src/modules/orders/proof.ts`, `src/modules/approvals/` |
 | Ops: agentic AI | ✅ parallel diagnosis + grounded agent with guardrailed actions | `src/modules/ops/` |
 | Ops: showstopper | ✅ city simulator, 4 chaos endpoints, `/ops` God-View | `src/modules/sim/`, `public/ops.html` |
+| Web app: landing + auth | ✅ editorial landing, 3D delivery rider (Three.js), one-click demo seats, sign in / register | `web/src/pages/Landing.tsx`, `Login.tsx`, `web/src/components/RiderScene.tsx` |
+| Web app: customer | ✅ menu + cart, idempotent order placement, demo checkout, live SSE tracking map, decomposed ETA, timeline, proof, concierge, demo conductor | `web/src/pages/CustomerOrder.tsx`, `TrackOrder.tsx`, `web/src/lib/conductor.ts` |
+| Web app: kitchen | ✅ live pass board (New → Preparing → Ready → On the road), accept / mark ready, revenue stats, kitchen switcher | `web/src/pages/RestaurantBoard.tsx` |
+| Web app: rider | ✅ shift presence + heartbeat, offer cards with countdown, accept, GPS navigation simulation, pickup / deliver with proof | `web/src/pages/RiderConsole.tsx` |
+| Web app: Ops God-View | ✅ React port: Leaflet + H3 surge, KPIs, live wire, order timeline + diagnosis, Copilot, HITL approvals, simulator + chaos | `web/src/pages/OpsPage.tsx` |
 
 ## Scripts
 
 | Command | What it does |
 |---|---|
 | `npm run dev` | API + workers with reload. |
-| `npm run build` / `npm start` | Compile to `dist/` / run `dist/server.js`. |
+| `npm run dev:web` | Vite dev server for the React app at `http://localhost:5173/app/` (proxies `/api` to 3000). |
+| `npm run build` / `npm start` | Compile the API to `dist/` / run `dist/server.js`. |
+| `npm run build:web` / `npm run build:all` | Build the React app into `web/dist/` / build API + web. |
 | `npm run migrate` | Apply pending SQL migrations. |
-| `npm run seed` | Upsert the four demo logins. |
+| `npm run seed` | Upsert the four demo logins, the demo kitchen and its menu. |
+| `npm run seed:demo` | Optional: add three more demo kitchens + menus (idempotent). |
 | `npm run seed:e2e` | Deterministic E2E seed + `e2e-seed-manifest.json` (local targets only). |
 | `npm test` | Full vitest suite (needs Postgres + Redis). |
 | `npx tsx scripts/simulate.ts --base-url http://localhost:3000 --orders 200 --riders 100 --duration 120` | G2: drives a running server, prints `SIMULATION_SUMMARY` JSON, exits 1 on a violated invariant. |
@@ -304,7 +353,30 @@ docker compose up -d postgres redis
 npm test
 ```
 
-## The /ops God-View
+## The web app (`/app/`)
+
+Open <http://localhost:3000/app/>. The landing page has one-click demo seats
+(no signup) for the four roles, plus a real sign-in / customer-registration
+page at `/app/login`.
+
+| Screen | Path | What it does |
+|---|---|---|
+| Landing | `/app/` | Editorial hero with a hand-built Three.js delivery rider on a scooter (procedural model, no downloaded assets; the rider leans with your cursor, the road scrolls, the wheels spin; holds still under reduced motion). Four role cards enter the demo seats. |
+| Customer order | `/app/customer` | Kitchens and menus from the API, category tabs, cart with quantities, delivery spot, optional promised time (JIT hold), idempotent `POST /api/orders`. |
+| Customer orders | `/app/customer/orders` | Role-scoped order history with status, payment and at-risk badges. |
+| Live tracking | `/app/customer/orders/:id` | Custom vector Bengaluru map with the restaurant, drop-off, animated route and moving rider; five-step progress; SSE stream (`snapshot`, `status`, `rider_location`, `eta`, `order_paid`); decomposed ETA bar; audit timeline; demo checkout; cancel; geo-proof card; grounded concierge drawer; and a **Demo conductor** that drives the real API as the demo kitchen and rider so one order can go from PLACED to DELIVERED from this screen alone. |
+| Kitchen board | `/app/restaurant` | Live pass in four columns (New, Preparing, Ready, On the road), Accept / Mark ready actions, payment gate messaging, today's revenue, recently finished list, kitchen switcher. |
+| Rider console | `/app/rider` | Start / end shift (presence heartbeat), offer cards with countdown and distances, one-tap accept, active delivery with route map, GPS navigation simulation that posts real pings, pickup and delivery controls, proof distance toast. |
+| Ops God-View | `/app/ops` | React port of the God-View: Leaflet dark map with H3 surge hexagons, riders and orders; KPI strip; live wire from `/api/ops/stream`; order list with timeline and parallel diagnosis; grounded Copilot; HITL approvals; city simulator and the four chaos drills. |
+
+Design notes: warm paper + tomato + ink palette, Fraunces / Manrope /
+JetBrains Mono bundled locally, custom SVG icon set (no emoji), Motion for
+page/card/drawer transitions, route-level code splitting (Three.js and Leaflet
+load only where needed), keyboard-visible focus rings, labelled controls,
+reduced-motion support, and responsive layouts down to 390 px. The classic
+vanilla-JS God-View remains at `/ops`.
+
+## The classic `/ops` God-View
 
 Open <http://localhost:3000/ops> and sign in with `admin@tomato.test` /
 `Admin123!`. The page shows a dark Bengaluru map with live H3 surge hexagons,
@@ -332,11 +404,11 @@ Or, for just the liveness check the brief describes,
 image runs with `NODE_ENV=production`, so it refuses to start with the
 `dev-secret` default: pass a real `JWT_SECRET`.
 
-The image is a multi-stage `node:24-alpine` build: compile with dev
-dependencies, then a runtime image with production dependencies only and
-`node dist/server.js` as the command. Migrations are a separate step (run
-`npm run migrate` against the database), not something the container does at
-startup.
+The image is a multi-stage `node:24-alpine` build: one stage compiles the API,
+a second stage builds the React app (`web/dist`), and the runtime image keeps
+production dependencies, `dist/` and `web/dist/` with `node dist/server.js` as
+the command. Migrations are a separate step (run `npm run migrate` against the
+database), not something the container does at startup.
 
 ## Deployment
 
@@ -360,13 +432,20 @@ src/
   server.ts            bootstraps the API, workers, sweepers, outbox relay, reconciler
   app.ts               Fastify app factory (plugins, routes, rate limits)
   config.ts            env parsing (zod)
-  db/                  pg pool + SQL migrations (001-008)
+  db/                  pg pool + SQL migrations (001-009, incl. menu_items)
   redis/               ioredis client
   auth/                JWT helpers, password hashing, role guards
   modules/
     auth/ orders/ riders/ dispatch/ tracking/ payments/ support/ eval/ admin/
-    outbox/ approvals/ ops/ sim/
-public/ops.html        single-page God-View dashboard
-scripts/               migrate, seed, seed-e2e, simulator, smoke
+    outbox/ approvals/ ops/ sim/ app/ web/
+public/ops.html        classic single-page God-View dashboard
+web/                   React 19 + Vite + Tailwind + Motion + Three.js app
+  src/pages/           Landing, Login, CustomerOrder, CustomerOrders, TrackOrder,
+                       RestaurantBoard, RiderConsole, OpsPage
+  src/components/      RiderScene (Three.js), RouteMap (SVG), AppShell, EtaBar,
+                       Timeline, SupportDrawer, ui primitives, icons
+  src/lib/             api client, types, formatting, geo, hooks, demo conductor
+  src/state/           auth + toast providers
+scripts/               migrate, seed, seed-demo, seed-e2e, simulator, smoke
 tests/                 unit + integration + race + chaos suites
 ```

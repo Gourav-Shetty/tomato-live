@@ -4,3 +4,7 @@ dist/
 coverage/
 logs/
 e2e-seed-manifest.json
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+.taste-skill/

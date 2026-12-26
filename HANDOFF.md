@@ -254,3 +254,55 @@ The new env vars all have safe defaults (see `.env.example`). On Railway set
 `SIM_ENABLED` and `OPS_UI_ENABLED` default to `true` so `/ops` and the chaos
 endpoints work out of the box. `TEST_HOOKS` must stay off in production (the
 config refuses it).
+
+---
+
+## 9. Web app (third build pass)
+
+On 26 Dec the owner asked for a full, working, modern frontend. It is built,
+verified in a real browser and committed on `main`.
+
+### What was added
+
+| Area | What | Where |
+|---|---|---|
+| Serving | Fastify serves the built React app at `/app/`; `/` redirects; SPA fallback; Docker builds `web/dist` | `src/modules/web/routes.ts`, `Dockerfile` |
+| Read models | Kitchens + menus, `/api/me/context`, role-scoped `/api/orders`, `/api/orders/:id/detail`, `/api/riders/:id/offer-board`, demo checkout `/api/orders/:id/pay` | `src/modules/app/routes.ts` |
+| Menu data | `menu_items` migration, demo kitchen menu in `seed`, optional 3 more kitchens in `seed:demo` | `src/db/migrations/009_menu_items.sql`, `scripts/demoMenu.ts`, `scripts/seed-demo.ts` |
+| Landing + auth | Editorial landing, procedural Three.js delivery rider, role cards, one-click demo seats, sign in / register | `web/src/pages/Landing.tsx`, `Login.tsx`, `web/src/components/RiderScene.tsx` |
+| Customer | Menu + cart, idempotent order, live SSE tracking map, ETA bar, timeline, payment, proof, concierge, demo conductor | `web/src/pages/CustomerOrder.tsx`, `TrackOrder.tsx`, `web/src/lib/conductor.ts` |
+| Kitchen | Live pass board, accept / mark ready, revenue stats, kitchen switcher | `web/src/pages/RestaurantBoard.tsx` |
+| Rider | Shift presence + heartbeat, offers with countdown, accept, GPS navigation simulation, pickup / deliver | `web/src/pages/RiderConsole.tsx` |
+| Ops | React God-View: Leaflet + H3, KPIs, live wire, timeline + diagnosis, Copilot, approvals, simulator + chaos | `web/src/pages/OpsPage.tsx` |
+
+### How to demo it
+
+1. `npm run migrate`, `npm run seed`, `npm run seed:demo` (optional).
+2. `npm --prefix web install`, `npm run build:web`, `npm run build`, `npm start`.
+3. Open `http://localhost:3000/app/`. Click **Order dinner** (demo customer).
+4. Add dishes, place the order, then click **Run the full night** in the Demo
+   conductor card. The order pays, is accepted, packed, offered, accepted,
+   picked up, tracked to the door and delivered with geo proof — all through
+   the real API.
+5. Open `/app/login` for the other demo seats: Kitchen, Rider, Ops. The Ops
+   seat has the simulator, chaos drills, Copilot and approvals.
+
+### Verification at handover
+
+- `npm --prefix web run build`: clean (entry ~132 KB gzipped; Three.js and
+  Leaflet split into lazy chunks).
+- Browser pass at 1440x900 and 390x844: landing, login, customer order, live
+  tracking, demo conductor to DELIVERED, kitchen accept/ready, rider
+  shift/offer/accept/navigate/pickup/deliver, Ops simulator + Copilot +
+  approvals, mobile drawer and mobile Ops; no console errors on the final pass.
+- Backend: `npm run build` clean; full vitest suite re-run after the additive
+  routes: **39 files, 385 tests passing**, plus `tests/app/appRoutes.test.ts`
+  (6 tests) for the new read models — **40 files, 391 tests** in total.
+- Contract smoke: `scripts/smoke.ts` against the local server with
+  `EVAL_MODE=true`: **12/12 PASS**.
+- Docker: `docker build -t tomato-live:web-test .` succeeds (331 MB image);
+  the container answers `/healthz`, `/app/`, `/app/ops` (SPA fallback) and
+  `/docs/json`.
+- Note: the demo conductor works best with the simulator idle. A busy demo
+  rider may hold another offer or be at capacity; the Rider console can finish
+  that delivery first.
