@@ -269,14 +269,19 @@ stored as integer paise and shown as `total` (rupees), `total_cents` and
 | `npx tsx scripts/smoke.ts --base-url <url>` | End-to-end contract checks against a running server. |
 | `npx tsx scripts/simulate.ts --base-url <url> --orders 300 --riders 100 --duration 120` | City load test; prints `SIMULATION_SUMMARY`, exits 1 if an invariant breaks. |
 
-## AI usage
+## AI usage log
 
-AI helped write the code, tests and docs from a written plan, and a second AI
-reviewer checked each change in a fresh context. Nothing in dispatch, payments,
-tracking or the factual part of support answers is AI-generated at runtime — the
-optional LLM is a disabled-by-default rephrasing layer with a guard that rejects
-any change to a status word or number. The full log of where AI helped, where
-its output was checked, and where it was deliberately not used is in
+| Tool | What it did | How it was checked |
+|---|---|---|
+| AI coding agent (implementer) | Wrote the backend, tests, scripts and React app task by task from a written plan. | Each task ran `tsc` and the vitest suite; results were recorded in the task report. |
+| AI coding agent (independent reviewer) | Read every diff cold in a fresh context and raised findings; the implementer fixed the Important ones before commit. | Owner-approved decisions D1–D16 in the design spec, not agent improvisation. |
+| Optional LLM rephrase (runtime) | Can reword an **already-built** support answer if `LLM_PROVIDER` and `LLM_API_KEY` are set. Off by default. | A deterministic guard rejects any rephrase that changes a status word or a number; the template is the fallback. |
+
+Nothing in dispatch, payments, tracking or the factual part of support answers is
+AI-generated at runtime — the support answer is assembled from real tool output
+(`getOrderStatus`, `getRiderLocation`, `getEta`, `getDelayReason`). Secrets, the
+GitHub repo, Railway and the final submission were the owner's, done by hand.
+The full log — including the Autonomous Ops pass and the web app pass — is in
 [`AI_USAGE.md`](AI_USAGE.md).
 
 ## Project layout
