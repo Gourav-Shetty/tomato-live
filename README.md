@@ -1,456 +1,307 @@
-# Tomato Live — Autonomous Ops Edition
+# 🍅 Tomato Live
 
-Order-dispatch and live-tracking platform for a food-delivery marketplace: a
-Fastify API plus an async dispatch worker, an H3 hexagonal spatial brain,
-Redis GEO rider tracking, SSE live tracking with a decomposed ETA, signed
-payment webhooks, grounded AI support, a grounded Ops & Triage agent, a
-self-healing state machine (zombie-rider dead-man switch, geo-fenced proof of
-delivery, HITL approvals), a Bengaluru city simulator with chaos endpoints,
-and a full React web app at `/app/` (landing, customer ordering + live
-tracking, kitchen board, rider console, and the Ops God-View) — backed by
-Postgres and Redis. The original single-page `/ops` dashboard is still served
-for the classic view.
+**Dinner, dispatched.** The software behind a food-delivery app: a customer orders,
+a kitchen cooks, the nearest free rider is offered the job in seconds, and the
+customer watches the rider come up the street on a live map with a live ETA.
 
-This is the India AI Open - Round 2 - Software Engineer (Backend) submission.
+Built for the **India AI Open · Round 2 · Software Engineer (Backend)** brief.
 
-- **Live app:** https://app-production-0d24c6a1.up.railway.app/app/ (root redirects there; `/app/login` has one-click demo seats)
-- **API docs:** https://app-production-0d24c6a1.up.railway.app/docs
-- **Repo:** https://github.com/Gourav-Shetty/tomato-live
+**Live app:** https://app-production-0d24c6a1.up.railway.app/app/
+&nbsp;·&nbsp; **API docs:** https://app-production-0d24c6a1.up.railway.app/docs
+&nbsp;·&nbsp; **Repo:** https://github.com/Gourav-Shetty/tomato-live
 
-The design document is [`docs/superpowers/specs/2026-12-21-tomato-live-design.md`](docs/superpowers/specs/2026-12-21-tomato-live-design.md),
-the Autonomous Ops Edition plan is [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md),
-and the reasoning behind the big choices is in [`ARCHITECTURE.md`](ARCHITECTURE.md).
-Deployment (Railway) is in [`DEPLOYMENT.md`](DEPLOYMENT.md), and the AI usage
-log the brief asks for is in [`AI_USAGE.md`](AI_USAGE.md).
+![Tomato Live landing page](docs/screenshots/landing.jpg)
 
-## Stack
+## What is it, in plain English?
 
-Node 24, TypeScript (strict), Fastify 5, Postgres 16, Redis 7, BullMQ,
-`h3-js` (H3 hexagonal grid), `@fastify/jwt`, `@fastify/swagger` (OpenAPI at
-`/docs`), `@fastify/static`, `@fastify/rate-limit`, `pg`, `ioredis`, `zod`,
-`vitest`.
+Tomato Live is a small Swiggy/Zomato for one city (Bengaluru). Four kinds of
+people use it:
 
-Frontend (`web/`): React 19, Vite 8, TypeScript, Tailwind CSS v4, Motion
-(Framer Motion), Three.js with `@react-three/fiber` + `@react-three/drei` (the
-hand-built low-poly delivery rider), Leaflet (Ops map), bundled Fraunces /
-Manrope / JetBrains Mono variable fonts. The built app is served by Fastify
-under `/app/`; `/` redirects there.
+| You are… | You can… |
+|---|---|
+| **A customer** | browse kitchens and menus, order dinner, pay, and follow your rider on a live map with an ETA that keeps updating |
+| **A kitchen** | see paid orders land on a board, accept them, and mark them ready for pickup |
+| **A rider** | go on shift, get an offer with a 30-second countdown, accept it, follow the route, pick up and deliver |
+| **An operator** | watch the whole city in an Ops God-View: riders, orders, busy surge zones, an AI Copilot, approvals, and stress-test buttons |
 
-One deployable: `src/server.ts` starts the API, the dispatch/timeout workers,
-the offline sweeper, the zombie-rider dead-man switch, the outbox relay and
-the dispatch reconciler in the same process, so a single container is the
-whole application (API + workers + built web app).
+The promise underneath is simple: **when food is ready, the nearest free rider
+gets an offer within seconds. No order is ever given to two riders, and no
+rider is ever given more than they can carry.**
 
-## Quick start (local)
+## Try it in 60 seconds
 
-Prerequisites: Node 24+ and Docker (for Postgres and Redis).
-
-```powershell
-# 1. Postgres + Redis
-docker compose up -d postgres redis
-
-# 2. Dependencies and configuration
-npm install
-Copy-Item .env.example .env      # bash: cp .env.example .env
-
-# 3. Schema and demo data
-npm run migrate
-npm run seed
-npm run seed:demo                # optional: 3 more kitchens + menus
-
-# 4. Build the web app and run it
-npm --prefix web install
-npm run build:web                # emits web/dist, served by Fastify at /app/
-npm run build; npm start         # or: npm run dev (API only, use dev:web for HMR)
-
-# 5. Open the app
-#    http://localhost:3000/app/   (landing + demo seats)
-#    http://localhost:3000/docs   (Swagger UI)
-#    http://localhost:3000/ops    (classic God-View)
-```
-
-For frontend hot reload, run the API (`npm run dev`) and `npm run dev:web` in
-two terminals; Vite serves <http://localhost:5173/app/> and proxies `/api` to
-port 3000.
-
-Check it is up:
-
-```powershell
-curl.exe http://localhost:3000/healthz     # {"status":"ok"}
-```
-
-Interactive API docs: <http://localhost:3000/docs> (OpenAPI JSON at
-`/docs/json`). Web app: <http://localhost:3000/app/> (one-click demo seats on
-`/app/login`). Classic Ops God-View: <http://localhost:3000/ops>.
-
-## Configuration
-
-Every value is optional in development; the defaults match
-[`.env.example`](.env.example). `src/config.ts` validates them with zod at
-startup.
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `PORT` | `3000` | HTTP port. |
-| `DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/tomato` | Postgres (source of truth for orders, offers, deliveries, payments, timeline, outbox, proofs, approvals, incidents). |
-| `TEST_DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/tomato_test` | Base URL for test databases (tests only; each suite gets its own database). |
-| `REDIS_URL` | `redis://localhost:6379` | Redis (GEO index, H3 cells, presence, BullMQ, offer timeouts, SSE pub/sub, outbox stream). |
-| `JWT_SECRET` | `dev-secret` | HS256 signing secret. **Set a real one in production:** with `NODE_ENV=production` the server refuses to start while the default is still in use. |
-| `WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | Payment webhook HMAC secret. The test secret is the brief's. |
-| `EVAL_MODE` | `false` | Enables `POST /api/eval/actors`. Set `true` on graded deployments. |
-| `OFFER_TIMEOUT_MS` | `30000` | How long a rider has to accept an offer. |
-| `PRESENCE_TTL_SEC` | `60` | A rider with no ping for this long is offline. |
-| `RATE_LIMIT_GLOBAL_MAX` | `1000` | Requests per window for the global limiter (see below). |
-| `RATE_LIMIT_WINDOW_MS` | `60000` | Window for the global limiter. |
-| `H3_RESOLUTION` | `8` | H3 cell resolution for the spatial index (~460 m hexagons). |
-| `H3_SURGE_ALPHA` | `0.5` | Alpha in the H3 surge formula `1 + alpha * demand / max(supply, 1)`. |
-| `DISPATCH_INITIAL_RADIUS_KM` / `DISPATCH_MAX_RADIUS_KM` / `DISPATCH_RADIUS_STEP_KM` | `2` / `10` / `2` | Expanding H3 k-ring dispatch search. |
-| `OSRM_URL` | `""` (disabled) | OSRM road-network ETA; empty = straight-line haversine fallback. |
-| `OSRM_TIMEOUT_MS` / `ETA_CACHE_TTL_SEC` | `1500` / `60` | OSRM timeout and Redis cache TTL. |
-| `JIT_ENABLED` | `true` | JIT hold: a READY order with `promised_at` delays dispatch until the rider should leave. |
-| `RETURNING_LOOKAHEAD_SEC` / `RETURNING_MAX_KM` | `120` / `1.5` | Almost-free returning-rider lookahead. |
-| `ZOMBIE_SWEEP_MS` | `5000` | Zombie-rider dead-man switch sweep interval. |
-| `DELIVERY_GEO_RADIUS_M` / `DELIVERY_GEO_ENFORCE` | `200` / `false` | Geo-fenced proof of delivery; enforce=false records the proof only. |
-| `APPROVAL_TTL_SEC` | `300` | HITL approval ticket TTL. |
-| `OUTBOX_POLL_MS` | `500` | Transactional outbox relay poll interval. |
-| `TEST_HOOKS` | `false` | Enables `POST /api/eval/payments/simulate`. **Refused when `NODE_ENV=production`.** |
-| `SIM_ENABLED` | `true` | Enables `/api/sim/*` city simulator + chaos endpoints, and the demo checkout `POST /api/orders/:id/pay` used by the web app. |
-| `OPS_UI_ENABLED` | `true` | Serves the `/ops` God-View page and its h3 bundle. |
-| `LLM_API_KEY` / `LLM_PROVIDER` / `LLM_BASE_URL` / `LLM_MODEL` | `""` | Optional LLM rephrase for support answers (deterministic templates are the default). |
-
-### Rate limiting
-
-Three layers, all returning the contract error envelope with
-`429 RATE_LIMITED`:
-
-- **Global:** `RATE_LIMIT_GLOBAL_MAX` per `RATE_LIMIT_WINDOW_MS`, per route,
-  keyed by the **authenticated user** (the JWT subject) when a token is
-  present, and by client IP otherwise. The limiter runs at `preHandler` after
-  authentication, so a fleet of riders behind one NAT - or the 100-rider
-  simulator from one machine - does not share one bucket. Raise the two
-  variables for heavier load; the defaults leave normal traffic untouched.
-- **Rider location:** 10 per second per **authenticated rider** (the JWT
-  subject, `POST /api/riders/:id/location`), independent of the global budget.
-  Keying by the caller - not the `:id` in the path - means one rider cannot
-  exhaust another rider's bucket.
-- **Auth credentials:** 30 per minute per IP on `/api/auth/login` and
-  `/api/auth/register`.
-
-`POST /api/payments/webhook` is exempt on purpose: provider events are signed
-and idempotent, and dropping one is worse than any abuse it could carry.
-
-## Test logins
-
-`npm run seed` creates four demo accounts (idempotent; safe to re-run):
+Open **[the live app](https://app-production-0d24c6a1.up.railway.app/app/)**, click
+**Order dinner**, and pick the **Customer** demo seat. No signup, no card.
+`/app/login` has one-click seats for all four roles:
 
 | Role | Email | Password |
 |---|---|---|
-| admin | `admin@tomato.test` | `Admin123!` |
-| customer | `customer@tomato.test` | `Customer123!` |
-| restaurant | `restaurant@tomato.test` | `Restaurant123!` |
-| rider | `rider@tomato.test` | `Rider123!` |
+| Customer | `customer@tomato.test` | `Customer123!` |
+| Restaurant | `restaurant@tomato.test` | `Restaurant123!` |
+| Rider | `rider@tomato.test` | `Rider123!` |
+| Ops (admin) | `admin@tomato.test` | `Admin123!` |
 
-`npm run seed` also gives the demo restaurant its menu (Tomato Demo Kitchen).
-`npm run seed:demo` (optional, idempotent) adds three more kitchens owned by
-the same demo restaurant account — Dosa District, Biryani Bureau and Filter &
-Fork — each with a menu, so the customer has a real choice and the kitchen
-board has a location switcher. The web app's `/app/login` page has one-click
-demo seats for all four accounts.
+1. **Customer seat** → pick a kitchen, add a dish to your bag, place the order.
+2. On the order page, press **Run the full night** in the Demo conductor card.
+   It drives the real kitchen and rider steps through the real API, so one tab
+   takes the order from *placed* to *delivered* while the map, ETA, timeline
+   and proof of delivery update live.
+3. Or do it yourself across seats: place an order as the customer, accept and
+   mark it ready on the kitchen board, then start your shift, accept the offer
+   and deliver it in the rider console.
 
-For scripted grading there is also `POST /api/eval/actors` (only with
-`EVAL_MODE=true`), which returns ready-made riders, restaurants and customers
-with tokens. Riders are created with a profile row but no Redis GEO entry or
-presence key, so a grader must `POST /api/riders/:id/location` for each rider
-(as the simulator does) before dispatch can offer that rider an order.
+## Take the tour
 
-## API summary
+### Pick a seat
+One-click demo seats, plus normal sign-in and customer registration.
 
-All errors use `{"error":{"code","message","details"}}`. Money is integer
-paise in the database and exposed as `total` (rupees, 2 dp), `total_cents` and
-`currency: "INR"`.
+![Login page](docs/screenshots/login.jpg)
 
-### Contract endpoints (the brief)
+### Order dinner
+Kitchens, menus, category tabs, a bag, your delivery spot and an optional
+"arrive by" time. Placing an order twice never creates two orders.
 
-| Method | Path | Who | Purpose |
-|---|---|---|---|
-| `POST` | `/api/auth/register` | anyone | Customer self-registration. |
-| `POST` | `/api/auth/login` | anyone | `{email,password}` → `{token,user}`. |
-| `GET` | `/api/auth/me` | any role | Current user from the JWT. |
-| `POST` | `/api/orders` | customer | Place an order (optional `Idempotency-Key`, optional `promised_at`). |
-| `GET` | `/api/orders/:id` | order participants, admin | Order JSON. |
-| `POST` | `/api/orders/:id/status` | per transition | `{status, override?}` - the state machine and role rules decide. |
-| `GET` | `/api/orders/:id/track` | order participants, admin | SSE stream (also accepts `?token=`). |
-| `POST` | `/api/riders/:id/location` | that rider, admin | `{lat,lng}` ping (aliases `latitude`/`longitude`). |
-| `GET` | `/api/riders/:id/offers` | that rider, admin | Exactly `{"offers":[{"offer_id","order_id"}]}`. |
-| `POST` | `/api/riders/:id/offers/:offerId/accept` | that rider, admin | Atomic accept. |
-| `POST` | `/api/payments/webhook` | signed provider | `X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`. |
-| `POST` | `/api/support/ask` | any role (per-order authz) | `{question, order_id?}` → grounded answer. |
-| `POST` | `/api/eval/actors` | anyone (EVAL_MODE only) | Create actors with tokens. |
-| `GET` | `/healthz` | anyone | Liveness for the platform healthcheck. |
-| `GET` | `/docs` | anyone | Swagger UI; `/docs/json` is the OpenAPI document. |
+![Customer menu and bag](docs/screenshots/customer.jpg)
 
-### Autonomous Ops Edition endpoints (additive)
+### Watch it arrive
+A custom map of Bengaluru with the kitchen, the drop-off, the route and the
+moving rider; a five-step progress bar; a live ETA that updates on every rider
+ping; the audit timeline; the payment receipt; proof of delivery; the grounded
+concierge; and the **Demo conductor** that can run the whole evening for you.
 
-| Method | Path | Who | Purpose |
-|---|---|---|---|
-| `GET` | `/api/orders/:id/timeline` | order participants, admin | Cursor-paginated audit timeline (`limit`, `cursor`, `kinds`). |
-| `GET` | `/api/orders/:id/proof` | order participants, admin | Latest geo-verified proof of delivery. |
-| `POST` | `/api/ops/diagnose` | admin | Parallel 7-leg order diagnosis with metrics. |
-| `POST` | `/api/ops/agent` | admin | Grounded Ops & Triage agent (read tools + guardrailed actions). |
-| `POST` | `/api/ops/classify-delay` | admin | Delay reason classification with evidence. |
-| `POST` | `/api/ops/approvals` | admin | Propose a HITL force-cancel ticket (READY/PICKED_UP only). |
-| `GET` | `/api/ops/approvals` | admin | List tickets (`?status=pending`). |
-| `GET` | `/api/ops/approvals/:id` | admin | Get a ticket. |
-| `POST` | `/api/ops/approvals/:id/confirm` | admin | Confirm and execute the cancel once (Redis lock + optimistic check). |
-| `POST` | `/api/ops/approvals/:id/reject` | admin | Reject a pending ticket. |
-| `GET` | `/api/ops/state` | admin | God-View snapshot: H3 hex surge, riders, orders, invariants. |
-| `GET` | `/api/ops/stream` | admin | SSE of the global `ops:live-stream` channel. |
-| `POST` | `/api/eval/payments/simulate` | admin / eval actor | `{order_id, outcome: "paid"|"failed"}` - only with `TEST_HOOKS=true`. |
-| `POST` | `/api/sim/start` / `stop` / `GET /api/sim/state` | admin | Bengaluru city simulator (virtual riders + paid orders). |
-| `POST` | `/api/sim/chaos/race-accept` | admin | 50 concurrent accepts on one offer → 1 winner, 49 × 409. |
-| `POST` | `/api/sim/chaos/kill-rider-gps` | admin | Silence a rider mid-order → dead-man switch heals it. |
-| `POST` | `/api/sim/chaos/rain-surge` | admin | Flood one H3 cell with orders → surge rises. |
-| `POST` | `/api/sim/chaos/spoof-far-delivery` | admin | Attempt a far DELIVERED → 409 GEO_MISMATCH. |
-| `GET` | `/ops` | anyone (page) | Classic single-page God-View dashboard (Leaflet + H3 + SSE + chaos buttons). |
+![Live order tracking after delivery](docs/screenshots/tracking.jpg)
 
-### App read models (additive, for the web app)
+### Run the kitchen
+Paid orders arrive in the **New** column; accept them, then mark them **Ready**.
+Today's delivered count and revenue are right above the board.
 
-These routes exist so the React screens load in one round trip. None of the
-graded contract endpoints changed shape.
+![Kitchen pass board](docs/screenshots/kitchen.jpg)
 
-| Method | Path | Who | Purpose |
-|---|---|---|---|
-| `GET` | `/api/restaurants` | any role | Kitchens with menus (kitchens without a menu are hidden unless they are yours). |
-| `GET` | `/api/me/context` | any role | `{user, rider, restaurants}` — display name plus the rider profile (with live presence) or owned kitchens. |
-| `GET` | `/api/orders` | any role | Role-scoped order list with items, kitchen, customer, rider, delivery point, payment status and `at_risk` (`?limit=`, `?active=true`). |
-| `GET` | `/api/orders/:id/detail` | order participants, admin | The same enriched order for one id; access rules identical to `GET /api/orders/:id`. |
-| `POST` | `/api/orders/:id/pay` | owning customer, admin | Demo checkout: settles the order through the real payment transaction (`SIM_ENABLED=true` only). |
-| `GET` | `/api/riders/:id/offer-board` | that rider, admin | Pending offers with kitchen, items, drop-off, expiry and pickup/drop distances. The contract `GET /api/riders/:id/offers` still returns exactly `{"offers":[{"offer_id","order_id"}]}`. |
+### Ride the city
+Go on shift (the console pings GPS for you), get offers with a countdown and
+distances to the kitchen and the door, accept, navigate, pick up and deliver.
 
-### Order lifecycle
+![Rider console with a live offer](docs/screenshots/rider.jpg)
 
-```
-PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED
-   |          |          |
-   +----------+----------+--> CANCELLED (per the rules in src/modules/orders/stateMachine.ts)
-```
+### See the whole city (Ops God-View)
+Riders, orders and H3 surge hexagons on a live map; KPIs and the invariant
+badge; a live wire of events; click any order for its timeline and diagnosis;
+an AI Copilot; human-in-the-loop approvals; a city simulator and chaos drills
+(50-rider race accept, kill a rider's GPS, rain surge, spoofed far delivery).
+The original single-page version of this dashboard still lives at `/ops`.
 
-`PLACED -> ACCEPTED` requires a successful payment (`402 PAYMENT_REQUIRED`
-otherwise). Re-posting the current status is a 200 no-op. `DELIVERED` records
-a geo-verified proof of delivery; with `DELIVERY_GEO_ENFORCE=true` a rider
-more than `DELIVERY_GEO_RADIUS_M` from the drop-off gets `409 GEO_MISMATCH`
-unless the request passes `override: true`.
+![Ops God-View](docs/screenshots/ops.jpg)
 
-## Live tracking (SSE)
+## Does it meet the brief?
 
-`GET /api/orders/:id/track` opens a `text/event-stream` (auth header or
-`?token=`, since `EventSource` cannot set headers) and sends one frame per
-event:
-
-| Event | Data |
-|---|---|
-| `snapshot` | `{order_id, status, rider, eta_seconds, eta_breakdown}` - first frame on connect; `rider` is `{id,name,online,lat,lng,at}` or `null`. |
-| `status` | `{order_id, status, at}` on every committed transition. |
-| `rider_location` | `{rider_id, lat, lng, at}` when the assigned rider pings. |
-| `eta` | `{order_id, eta_seconds, eta_breakdown, at}` recomputed on pings. |
-| `order_at_risk` | `{order_id, rider_id, incident_id, at_risk: true}` when a picked-up rider goes silent. |
-| `ping` | `{}` keep-alive every 15 s. |
-
-`eta_breakdown` is `{o2a_seconds, fm_seconds, wt_seconds, lm_seconds, total_seconds, source}`:
-the decomposed ETA stitched as `max(O2A + FM, PREP) + LM` (OSRM road durations
-when `OSRM_URL` is set, haversine otherwise).
-
-Dispatch/payment events (`offer_created`, `offer_accepted`, `rider_assigned`,
-`order_paid`, `zombie_rider_revoked`) travel on the same per-order channel and
-are forwarded too. Slow consumers are bounded: each stream keeps at most 16
-queued frames, coalescing repeated `status`/`eta`/`rider_location` frames
-instead of growing memory.
-
-## Dispatch in one paragraph
-
-When an order is paid and `READY`, the HTTP handler only enqueues a BullMQ job
-(with a JIT hold delay when `promised_at` is set). The worker locks the order
-row, expands H3 rings outward from the restaurant, ranks online riders with
-free capacity by `distance / surge` (surge = live H3 hex demand/supply ratio;
-distance = OSRM road duration when configured), considers batch fits and
-almost-free returning riders first, inserts one pending offer with a 30 s
-expiry, and schedules the timeout job. Accept is one Postgres transaction whose
-invariants (I1-I5) make double assignment impossible: the partial unique index
-`one_pending_offer_per_order`, rider row locks, the guarded offer update, the
-in-transaction `expires_at` check and the re-check of `orders.rider_id`.
-`ARCHITECTURE.md` has the details.
-
-## Self-healing & safety
-
-- **Transactional outbox:** every state change stages its event in
-  `outbox_events` inside the same transaction; a relay drains it in id order
-  to the order/rider channels and the global `ops:live-stream` (a Redis blip
-  delays an event instead of losing it).
-- **Zombie-rider dead-man switch:** a rider whose 60 s heartbeat expired while
-  carrying an order is revoked pre-pickup (delivery cancelled, order
-  re-dispatched) or flagged `at_risk` post-pickup (incident + SSE warning +
-  HITL force-cancel ticket).
-- **Geo-fenced proof of delivery:** the rider's last Redis ping is compared
-  with the drop-off when the order is marked DELIVERED; the proof row is
-  written in the same transaction.
-- **HITL approvals:** risky force-cancels are tickets; confirmation takes a
-  per-ticket Redis lock, re-checks the order state, executes once and appends
-  a token-free audit line to `logs/approval_audit.jsonl`.
-- **Ops agent:** `POST /api/ops/agent` calls real read tools (diagnose,
-  timeline, rider telemetry, H3 zone surge, offer cascade) and guardrailed
-  action tools (`triggerStalledRiderRedispatch`, `issueSlaDelayCredit`,
-  `proposeOpsHitlAction`) whose policy checks run in code before anything
-  changes.
-
-## Feature status
-
-| Requirement | Status | Where |
+| Brief | Status | Where it lives |
 |---|---|---|
-| M1 Auth and roles | ✅ JWT HS256, 4 roles, scrypt passwords, error envelope, schema validation | `src/auth/`, `src/modules/auth/` |
-| M2 Order state machine | ✅ legal transitions only, role rules, paid gate, idempotent creation | `src/modules/orders/` |
-| M3 Rider locations | ✅ Redis GEO + H3 cell index + 60 s presence TTL + offline sweeper | `src/modules/riders/`, `src/modules/dispatch/h3.ts` |
-| M4 Dispatch | ✅ BullMQ worker, H3 k-ring expansion, 30 s offers, timeout, retry, DB invariants | `src/modules/dispatch/` |
-| M5 Live tracking | ✅ SSE snapshot/status/location/ETA, decomposed ETA, 15 s keep-alive, bounded queues | `src/modules/tracking/` |
-| M6 Payments | ✅ signed webhook, 5 min replay window, idempotent effect, payment gate | `src/modules/payments/` |
-| M7 AI support | ✅ grounded deterministic tools, optional LLM rephrase, ops delay classifier | `src/modules/support/` |
-| G1 Race tests | ✅ parallel accepts, parallel dispatch, capacity, late accept, webhook replay | `tests/dispatch/races.test.ts`, `tests/payments/` |
-| G2 Simulator | ✅ 200 orders / 100 moving riders with invariant checks | `scripts/simulate.ts` |
-| Bonus: rate limiting | ✅ global + per-rider + auth limits, webhook exempt | `src/app.ts`, `src/modules/riders/routes.ts` |
-| Bonus: batching | ✅ second order onto an existing rider route, ETA stop penalty | `src/modules/dispatch/`, `src/modules/tracking/` |
-| Bonus: surge-aware assignment | ✅ H3 hex demand/supply ratio ranks candidates | `src/modules/dispatch/h3.ts` |
-| Ops: event backbone | ✅ order timeline + transactional outbox + `ops:live-stream` | `src/modules/orders/timeline.ts`, `src/modules/outbox/` |
-| Ops: H3 + JIT + OSRM | ✅ H3 hex indexing, k-ring expansion, returning lookahead, OSRM ETA, JIT hold | `src/modules/dispatch/`, `src/modules/tracking/osrm.ts` |
-| Ops: self-healing | ✅ zombie-rider dead-man switch, geo-fenced proof, HITL approvals | `src/modules/riders/zombieSweeper.ts`, `src/modules/orders/proof.ts`, `src/modules/approvals/` |
-| Ops: agentic AI | ✅ parallel diagnosis + grounded agent with guardrailed actions | `src/modules/ops/` |
-| Ops: showstopper | ✅ city simulator, 4 chaos endpoints, `/ops` God-View | `src/modules/sim/`, `public/ops.html` |
-| Web app: landing + auth | ✅ editorial landing, 3D delivery rider (Three.js), one-click demo seats, sign in / register | `web/src/pages/Landing.tsx`, `Login.tsx`, `web/src/components/RiderScene.tsx` |
-| Web app: customer | ✅ menu + cart, idempotent order placement, demo checkout, live SSE tracking map, decomposed ETA, timeline, proof, concierge, demo conductor | `web/src/pages/CustomerOrder.tsx`, `TrackOrder.tsx`, `web/src/lib/conductor.ts` |
-| Web app: kitchen | ✅ live pass board (New → Preparing → Ready → On the road), accept / mark ready, revenue stats, kitchen switcher | `web/src/pages/RestaurantBoard.tsx` |
-| Web app: rider | ✅ shift presence + heartbeat, offer cards with countdown, accept, GPS navigation simulation, pickup / deliver with proof | `web/src/pages/RiderConsole.tsx` |
-| Web app: Ops God-View | ✅ React port: Leaflet + H3 surge, KPIs, live wire, order timeline + diagnosis, Copilot, HITL approvals, simulator + chaos | `web/src/pages/OpsPage.tsx` |
+| **M1** Auth & roles (customer, restaurant, rider, admin) | ✅ JWT, validated input, one error format | `src/auth/`, `src/modules/auth/` |
+| **M2** Order state machine + idempotent creation | ✅ legal moves only, role rules, paid gate, `Idempotency-Key` | `src/modules/orders/` |
+| **M3** Rider locations, offline after 60 s | ✅ Redis GEO + presence TTL + offline sweeper | `src/modules/riders/` |
+| **M4** Dispatch, safe under concurrency | ✅ queue worker, nearest-first, 30 s offers, no double assignment, capacity respected | `src/modules/dispatch/`, `src/modules/riders/acceptService.ts` |
+| **M5** Live tracking with updating ETA | ✅ SSE stream, decomposed ETA, 15 s keep-alive | `src/modules/tracking/` |
+| **M6** Signed payment webhook, idempotent | ✅ HMAC check, replay window, payment gate | `src/modules/payments/` |
+| **M7** Grounded AI support + delay reasons | ✅ answers only from real order data via tools | `src/modules/support/` |
+| **G1** Dispatch race tests | ✅ parallel accepts, parallel dispatch, capacity, late accept, webhook replay | `tests/dispatch/races.test.ts` |
+| **G2** Simulator: 200 orders, 100 moving riders | ✅ plus invariant checks | `scripts/simulate.ts` |
+| **Bonus** Batching, surge-aware assignment, rate limiting | ✅ 2 orders on one route, H3 demand/supply ranking, tiered limits | `src/modules/dispatch/`, `src/app.ts` |
+| **Extras** Ops God-View, self-healing, chaos drills, React app | ✅ timeline + outbox, dead-man switch, geo proof, HITL approvals, simulator, 3D landing, customer/kitchen/rider/ops screens | `src/modules/`, `web/` |
 
-## Scripts
+## How it works (in plain English)
 
-| Command | What it does |
-|---|---|
-| `npm run dev` | API + workers with reload. |
-| `npm run dev:web` | Vite dev server for the React app at `http://localhost:5173/app/` (proxies `/api` to 3000). |
-| `npm run build` / `npm start` | Compile the API to `dist/` / run `dist/server.js`. |
-| `npm run build:web` / `npm run build:all` | Build the React app into `web/dist/` / build API + web. |
-| `npm run migrate` | Apply pending SQL migrations. |
-| `npm run seed` | Upsert the four demo logins, the demo kitchen and its menu. |
-| `npm run seed:demo` | Optional: add three more demo kitchens + menus (idempotent). |
-| `npm run seed:e2e` | Deterministic E2E seed + `e2e-seed-manifest.json` (local targets only). |
-| `npm test` | Full vitest suite (needs Postgres + Redis). |
-| `npx tsx scripts/simulate.ts --base-url http://localhost:3000 --orders 200 --riders 100 --duration 120` | G2: drives a running server, prints `SIMULATION_SUMMARY` JSON, exits 1 on a violated invariant. |
-| `npx tsx scripts/smoke.ts --base-url http://localhost:3000` | End-to-end contract smoke check; PASS/FAIL per check, exits 1 on failure. |
+1. **Order in.** A customer posts an order; it is stored in Postgres. An
+   `Idempotency-Key` makes a double-tap return the same order.
+2. **Money in.** The payment provider calls a webhook signed with HMAC. It is
+   verified, replayed events are ignored, and the order becomes paid.
+3. **Kitchen says ready.** The API does not dispatch inside the request — it
+   drops a job on a BullMQ queue (Redis) and answers right away.
+4. **Dispatch worker picks a rider.** It locks the order, searches outward in
+   H3 hexagon rings from the kitchen, ranks online riders with free capacity
+   by distance and local surge, and offers the job to one rider for 30 seconds.
+   If nobody accepts, the offer expires and the next rider gets it.
+5. **Accept is one transaction.** The offer row, rider row and order row are
+   checked under locks; a partial unique index allows only one live offer per
+   order. That is why a race of 50 accepts has exactly one winner.
+6. **Riders ping every 5 seconds.** Each ping is one small Redis pipeline
+   (GEO position + 60 s presence TTL + heartbeat). No database write on the
+   hot path. No ping for 60 s → the rider is offline.
+7. **Tracking is a live stream.** The customer's browser holds an SSE
+   connection and receives rider position, status changes and a recomputed
+   ETA (road times from OSRM when configured, straight-line otherwise).
+8. **It heals itself.** A rider who goes silent while carrying an order is
+   replaced before pickup, or flagged at-risk after pickup for an operator to
+   approve a cancel. Delivery records a geo-checked proof.
+9. **AI that does not make things up.** Support answers are assembled from
+   real tools (order state, rider position, ETA) and the optional LLM may only
+   rephrase, never change a status or a number. The Ops Copilot uses the same
+   grounded tools, with risky actions turned into approval tickets.
 
-### Running the tests
+```
+ Customer · Kitchen · Rider · Ops  (React app at /app/)
+                 │  REST + SSE
+                 ▼
+          Fastify API  ──────────────►  PostgreSQL (orders, offers, payments, timeline, outbox)
+                 │                           ▲
+                 ▼                           │
+          Redis (GEO positions, presence, queue, pub/sub) ──►  Dispatch worker (BullMQ · H3 rings · 30 s offers)
+```
 
-Postgres and Redis must be reachable at `localhost:5432` / `localhost:6379`
-(docker compose). The suites create their own databases from
-`TEST_DATABASE_URL` and use Redis database 1 only, so they never touch the
-development data. Files run one at a time because the integration suites share
-that Redis database.
+## Tech stack
+
+**Backend:** Node 24, TypeScript, Fastify 5, PostgreSQL 16, Redis 7, BullMQ,
+H3 (`h3-js`), Zod, JWT, OpenAPI (Swagger at `/docs`), Vitest.
+**Frontend:** React 19, Vite, Tailwind CSS v4, Motion, Three.js
+(`@react-three/fiber`, `@react-three/drei` — the 3D rider is built from code,
+not a downloaded model), Leaflet for the Ops map, bundled Fraunces / Manrope /
+JetBrains Mono fonts.
+One container is the whole product: `src/server.ts` starts the API, dispatch
+workers and sweepers in one process and also serves the built web app.
+
+## Run it on your computer
+
+You need **Node 24+** and **Docker** (for Postgres and Redis).
 
 ```powershell
 docker compose up -d postgres redis
-npm test
+npm install
+Copy-Item .env.example .env        # bash: cp .env.example .env
+npm run migrate                    # create tables
+npm run seed                       # demo logins + demo kitchen + menu
+npm run seed:demo                  # optional: 3 more kitchens
+npm --prefix web install
+npm run build:web                  # build the React app into web/dist
+npm run build; npm start           # API + workers + web app on :3000
 ```
 
-## The web app (`/app/`)
+Open <http://localhost:3000/app/> (the same four demo seats), API docs at
+<http://localhost:3000/docs>, classic Ops dashboard at
+<http://localhost:3000/ops>. Check it is alive with
+`curl.exe http://localhost:3000/healthz`.
 
-Open <http://localhost:3000/app/>. The landing page has one-click demo seats
-(no signup) for the four roles, plus a real sign-in / customer-registration
-page at `/app/login`.
+For frontend hot reload, run `npm run dev` and `npm run dev:web` in two
+terminals and open <http://localhost:5173/app/>.
 
-| Screen | Path | What it does |
+## Configuration
+
+Everything has a sensible default in development; see
+[`.env.example`](.env.example) for the full annotated list. The ones that
+matter most:
+
+| Variable | Default | What it does |
 |---|---|---|
-| Landing | `/app/` | Editorial hero with a hand-built Three.js delivery rider on a scooter (procedural model, no downloaded assets; the rider leans with your cursor, the road scrolls, the wheels spin; holds still under reduced motion). Four role cards enter the demo seats. |
-| Customer order | `/app/customer` | Kitchens and menus from the API, category tabs, cart with quantities, delivery spot, optional promised time (JIT hold), idempotent `POST /api/orders`. |
-| Customer orders | `/app/customer/orders` | Role-scoped order history with status, payment and at-risk badges. |
-| Live tracking | `/app/customer/orders/:id` | Custom vector Bengaluru map with the restaurant, drop-off, animated route and moving rider; five-step progress; SSE stream (`snapshot`, `status`, `rider_location`, `eta`, `order_paid`); decomposed ETA bar; audit timeline; demo checkout; cancel; geo-proof card; grounded concierge drawer; and a **Demo conductor** that drives the real API as the demo kitchen and rider so one order can go from PLACED to DELIVERED from this screen alone. |
-| Kitchen board | `/app/restaurant` | Live pass in four columns (New, Preparing, Ready, On the road), Accept / Mark ready actions, payment gate messaging, today's revenue, recently finished list, kitchen switcher. |
-| Rider console | `/app/rider` | Start / end shift (presence heartbeat), offer cards with countdown and distances, one-tap accept, active delivery with route map, GPS navigation simulation that posts real pings, pickup and delivery controls, proof distance toast. |
-| Ops God-View | `/app/ops` | React port of the God-View: Leaflet dark map with H3 surge hexagons, riders and orders; KPI strip; live wire from `/api/ops/stream`; order list with timeline and parallel diagnosis; grounded Copilot; HITL approvals; city simulator and the four chaos drills. |
+| `PORT` | `3000` | HTTP port (Railway injects its own). |
+| `DATABASE_URL` | local Postgres | The source of truth for orders, offers, payments, timeline. |
+| `REDIS_URL` | local Redis | Rider positions, presence, queue, timeouts, live channels. |
+| `JWT_SECRET` | `dev-secret` | Signing key. **Production refuses to start with the default.** |
+| `WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | HMAC secret for the payment webhook (the brief's test secret). |
+| `EVAL_MODE` | `false` | Turns on `POST /api/eval/actors` for automated grading. **Set `true` on the graded deployment.** |
+| `OFFER_TIMEOUT_MS` | `30000` | How long a rider has to accept an offer. |
+| `PRESENCE_TTL_SEC` | `60` | A rider silent for this long goes offline. |
+| `SIM_ENABLED` | `true` | City simulator, chaos endpoints and the web app's demo checkout. |
+| `TEST_HOOKS` | `false` | Test-only payment simulation; refused in production. |
 
-Design notes: warm paper + tomato + ink palette, Fraunces / Manrope /
-JetBrains Mono bundled locally, custom SVG icon set (no emoji), Motion for
-page/card/drawer transitions, route-level code splitting (Three.js and Leaflet
-load only where needed), keyboard-visible focus rings, labelled controls,
-reduced-motion support, and responsive layouts down to 390 px. The classic
-vanilla-JS God-View remains at `/ops`.
+## API (especially for the automated tests)
 
-## The classic `/ops` God-View
+All errors have one shape: `{"error":{"code","message","details"}}`. Money is
+stored as integer paise and shown as `total` (rupees), `total_cents` and
+`currency: "INR"`. Interactive docs are at `/docs`, the OpenAPI JSON at
+`/docs/json`.
 
-Open <http://localhost:3000/ops> and sign in with `admin@tomato.test` /
-`Admin123!`. The page shows a dark Bengaluru map with live H3 surge hexagons,
-moving riders, active orders and routes, a live invariants badge (I1–I5),
-the order timeline + decomposed ETA bar, the AI Ops Copilot, HITL approval
-buttons, and one-click chaos buttons (50-rider race, kill rider GPS, rain
-surge, spoof far delivery). It polls `/api/ops/state` every 3 s and listens to
-`/api/ops/stream` (SSE) for live events.
+| Method | Path | Who | What |
+|---|---|---|---|
+| `POST` | `/api/auth/register` | anyone | Customer registration. |
+| `POST` | `/api/auth/login` | anyone | `{email,password}` → `{token,user}`. |
+| `GET` | `/api/auth/me` | any role | Current user. |
+| `POST` | `/api/orders` | customer | Place an order (optional `Idempotency-Key`, optional `promised_at`). |
+| `GET` | `/api/orders/:id` | order participants, admin | Order JSON (`id`, `status`, `total`, …). |
+| `POST` | `/api/orders/:id/status` | whoever the transition allows | `{status, override?}` — state machine and role rules decide. |
+| `GET` | `/api/orders/:id/track` | order participants, admin | SSE stream (header or `?token=`). |
+| `POST` | `/api/riders/:id/location` | that rider, admin | `{lat,lng}` ping (`latitude`/`longitude` also accepted). |
+| `GET` | `/api/riders/:id/offers` | that rider, admin | Exactly `{"offers":[{"offer_id","order_id"}]}`. |
+| `POST` | `/api/riders/:id/offers/:offerId/accept` | that rider, admin | Atomic accept. |
+| `POST` | `/api/payments/webhook` | signed provider | `X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`. |
+| `POST` | `/api/support/ask` | any role (per-order access check) | `{question, order_id?}` → grounded answer. |
+| `POST` | `/api/eval/actors` | anyone, `EVAL_MODE=true` only | `{riders, restaurants, customers, near, rider_capacity}` → actors with tokens. |
+| `GET` | `/healthz` · `/docs` | anyone | Liveness · Swagger UI. |
 
-## Docker
+**Notes for test harnesses**
 
-```powershell
-docker build -t tomato-live .
-# The containers reach Postgres/Redis on the compose network; the API is on 3000.
-docker run --rm --network tomato-live_default -p 3000:3000 `
-  -e DATABASE_URL=postgres://postgres:postgres@postgres:5432/tomato `
-  -e REDIS_URL=redis://redis:6379 `
-  -e JWT_SECRET=local-docker-secret `
-  -e EVAL_MODE=true tomato-live
-```
+- Eval riders get a profile but no position yet — send one
+  `POST /api/riders/:id/location` per rider (as `scripts/simulate.ts` does)
+  before expecting dispatch to offer them an order.
+- Order lifecycle: `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`, with
+  cancellation rules in `src/modules/orders/stateMachine.ts`.
+  `PLACED → ACCEPTED` needs a successful payment (`402 PAYMENT_REQUIRED`
+  otherwise); re-posting the current status is a 200 no-op.
+- `GET /api/orders/:id/track` sends named SSE frames: `snapshot` (first
+  frame: `{order_id,status,rider,eta_seconds,eta_breakdown}`), `status`,
+  `rider_location`, `eta`, `order_at_risk`, and a `ping` keep-alive every 15 s.
+- `GET /api/orders/:id/timeline`, `/api/ops/*`, `/api/sim/*` and the web
+  app's read models (`/api/restaurants`, `/api/me/context`, `/api/orders`,
+  `/api/orders/:id/detail`, `/api/orders/:id/pay`,
+  `/api/riders/:id/offer-board`) are additive extras documented in `/docs`.
+  None of the contract routes above changed shape.
 
-Or, for just the liveness check the brief describes,
-`docker run --env-file .env -e JWT_SECRET=local-docker-secret -p 3000:3000 tomato-live`
-(the app answers `/healthz` even while Postgres/Redis are unreachable). The
-image runs with `NODE_ENV=production`, so it refuses to start with the
-`dev-secret` default: pass a real `JWT_SECRET`.
+## Verification
 
-The image is a multi-stage `node:24-alpine` build: one stage compiles the API,
-a second stage builds the React app (`web/dist`), and the runtime image keeps
-production dependencies, `dist/` and `web/dist/` with `node dist/server.js` as
-the command. Migrations are a separate step (run `npm run migrate` against the
-database), not something the container does at startup.
+- **Tests:** 392 tests in 40 files pass (`npm test`) — unit, integration,
+  dispatch races, payment replay/forgery, SSE, AI support, ops and chaos.
+- **Contract smoke:** `scripts/smoke.ts` → **12/12 PASS** against the live URL.
+- **Load simulation (live URL):** 100 riders, 300 orders, 120 s →
+  300/300 orders dispatched, p50 dispatch **845 ms**, p95 **1.6 s**,
+  **0 double assignments** (checked in the API and in Postgres),
+  **0 capacity violations**, 0 ping/status/delivery failures.
+- **Browser pass:** 1440×900 and 390×844 — landing, seats, ordering, live
+  tracking, demo conductor to delivered with proof, kitchen, rider, Ops.
+- **Docker:** `docker build -t tomato-live .` builds one image that serves
+  `/healthz`, `/app/`, `/ops` and `/docs`.
 
-## Deployment
+## Scripts
 
-Railway Free plan: three services (app, Postgres, Redis), `EVAL_MODE=true`,
-`WEBHOOK_SECRET=whsec_aiopen_r2_test`, healthcheck `/healthz`. The exact steps,
-including the ones still to run, are in [`DEPLOYMENT.md`](DEPLOYMENT.md).
+| Command | Does |
+|---|---|
+| `npm run dev` / `npm run dev:web` | API with reload / Vite dev server for the UI. |
+| `npm run build` / `npm start` | Compile the API / run it. |
+| `npm run build:web` / `npm run build:all` | Build the UI / build both. |
+| `npm run migrate` / `npm run seed` / `npm run seed:demo` | Tables / demo logins + menu / three more kitchens. |
+| `npm test` | Full test suite (needs local Postgres + Redis). |
+| `npx tsx scripts/smoke.ts --base-url <url>` | End-to-end contract checks against a running server. |
+| `npx tsx scripts/simulate.ts --base-url <url> --orders 300 --riders 100 --duration 120` | City load test; prints `SIMULATION_SUMMARY`, exits 1 if an invariant breaks. |
 
 ## AI usage
 
-A summary is in the README checklist spirit here; the full log is
-[`AI_USAGE.md`](AI_USAGE.md). The runtime "AI support" answers are grounded in
-deterministic tool output - an optional LLM may only rephrase, guarded against
-changed facts and numbers - so the product never depends on an external model.
-The Ops agent is likewise deterministic: a keyword planner picks real read
-tools and guardrailed action tools; nothing is invented.
+AI helped write the code, tests and docs from a written plan, and a second AI
+reviewer checked each change in a fresh context. Nothing in dispatch, payments,
+tracking or the factual part of support answers is AI-generated at runtime — the
+optional LLM is a disabled-by-default rephrasing layer with a guard that rejects
+any change to a status word or number. The full log of where AI helped, where
+its output was checked, and where it was deliberately not used is in
+[`AI_USAGE.md`](AI_USAGE.md).
 
 ## Project layout
 
 ```
 src/
-  server.ts            bootstraps the API, workers, sweepers, outbox relay, reconciler
-  app.ts               Fastify app factory (plugins, routes, rate limits)
-  config.ts            env parsing (zod)
-  db/                  pg pool + SQL migrations (001-009, incl. menu_items)
-  redis/               ioredis client
-  auth/                JWT helpers, password hashing, role guards
+  server.ts          starts the API, dispatch workers and sweepers
+  app.ts             Fastify app (plugins, routes, rate limits)
   modules/
-    auth/ orders/ riders/ dispatch/ tracking/ payments/ support/ eval/ admin/
+    auth/ orders/ riders/ dispatch/ tracking/ payments/ support/ eval/
     outbox/ approvals/ ops/ sim/ app/ web/
-public/ops.html        classic single-page God-View dashboard
-web/                   React 19 + Vite + Tailwind + Motion + Three.js app
-  src/pages/           Landing, Login, CustomerOrder, CustomerOrders, TrackOrder,
-                       RestaurantBoard, RiderConsole, OpsPage
-  src/components/      RiderScene (Three.js), RouteMap (SVG), AppShell, EtaBar,
-                       Timeline, SupportDrawer, ui primitives, icons
-  src/lib/             api client, types, formatting, geo, hooks, demo conductor
-  src/state/           auth + toast providers
-scripts/               migrate, seed, seed-demo, seed-e2e, simulator, smoke
-tests/                 unit + integration + race + chaos suites
+  db/migrations/     SQL migrations 001–009
+public/ops.html      classic single-page Ops dashboard
+web/                 React + Vite + Tailwind + Motion + Three.js app
+  src/pages/         Landing, Login, CustomerOrder, CustomerOrders, TrackOrder,
+                     RestaurantBoard, RiderConsole, OpsPage
+docs/screenshots/    the pictures in this README
+scripts/             migrate, seed, seed-demo, simulator, smoke
+tests/               unit, integration, race and chaos suites
 ```
+
+## More docs
+
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — diagram, data model, dispatch
+  invariants, scaling notes, trade-offs.
+- [`DEPLOYMENT.md`](DEPLOYMENT.md) — how the live Railway deployment is set up.
+- [`AI_USAGE.md`](AI_USAGE.md) — the AI usage log.
+- [`HANDOFF.md`](HANDOFF.md) — what was built and how it was verified.
