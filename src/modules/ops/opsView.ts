@@ -107,8 +107,16 @@ export async function getOpsState(app: FastifyInstance): Promise<Record<string, 
   // Invariants I1-I5: the numbers a grader would check, live.
   const [doubleAssignments, capacityViolations, pendingOffers, openIncidents, pendingApprovals] =
     await Promise.all([
+      // A double assignment is an order with more than one *active* delivery at
+      // the same time. Historical rows are legitimate: a cancelled delivery
+      // (released rider / zombie re-dispatch) followed by a new one stays in
+      // the table as an audit trail, so counting all rows would false-positive.
       app.db.query<{ count: string }>(
-        "SELECT count(*) FROM (SELECT order_id FROM deliveries GROUP BY order_id HAVING count(*) > 1) x",
+        `SELECT count(*) FROM (
+           SELECT order_id FROM deliveries
+            WHERE status IN ('assigned', 'picked_up')
+            GROUP BY order_id HAVING count(*) > 1
+         ) x`,
       ),
       app.db.query<{ count: string }>(
         `SELECT count(*) FROM (

@@ -146,6 +146,30 @@ describe("/ops God-View", () => {
     expect(body.sim).toMatchObject({ running: false });
   });
 
+  it("does not count a cancelled-then-redispatched delivery as a double assignment", async () => {
+    const riderUserId = await insertUser("rider");
+    const riderId = randomUUID();
+    await stores.db.query("INSERT INTO riders (id, user_id, capacity) VALUES ($1, $2, 2)", [riderId, riderUserId]);
+    const orderId = randomUUID();
+    await stores.db.query(
+      "INSERT INTO orders (id, customer_id, restaurant_id, status, payment_status, total_cents) VALUES ($1, $2, $3, 'READY', 'paid', 15000)",
+      [orderId, customerId, restaurantId],
+    );
+    // The audit trail keeps the released delivery next to the one that succeeded.
+    await stores.db.query(
+      "INSERT INTO deliveries (order_id, rider_id, status) VALUES ($1, $2, 'cancelled'), ($1, $2, 'delivered')",
+      [orderId, riderId],
+    );
+
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/ops/state",
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().invariants).toMatchObject({ double_assignments: 0, ok: true });
+  });
+
   it("refuses non-admins on state and stream", async () => {
     const state = await app.inject({
       method: "GET",
